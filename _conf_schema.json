@@ -3,6 +3,7 @@
         "type": "string",
         "description": "数据源：auto / pack / api",
         "default": "auto",
+        "options": ["auto", "pack", "api"],
         "hint": "auto=优先用官方数据包（本地查询，几乎不请求在线服务），没有就先用在线查询回答并在后台下载；pack=只用本地数据包；api=只用实时在线查询。"
     },
     "api_endpoint": {
@@ -33,7 +34,7 @@
         "type": "int",
         "description": "数据包体积上限（MB）",
         "default": 128,
-        "hint": "超过该体积就放弃下载并回落到在线查询，防止异常包撑爆磁盘。"
+        "hint": "超限时放弃下载并保留可用旧包。无可用包时，auto 回退到在线查询，pack 报错且不使用在线查询服务。"
     },
     "timeout": {
         "type": "int",

@@ -17,7 +17,7 @@ import asyncio
 from contextlib import suppress
 from typing import Any
 
-from .client import DnaClient, DnaError
+from .client import DnaClient, DnaError, normalize_max_chars
 from .pack import DnaPack, error_detail
 
 MODE_AUTO = "auto"
@@ -58,24 +58,26 @@ class DnaGateway:
         """
         self.api = api
         self.pack = pack
-        self.mode = mode if mode in VALID_MODES else MODE_AUTO
-        self.max_chars = max_chars
+        if mode not in VALID_MODES:
+            raise ValueError(f"未知 data_source：{mode!r}，可用值为 auto、pack、api")
+        self.mode = mode
+        self.max_chars = normalize_max_chars(max_chars)
         self._log = log if log is not None else _SilentLogger()
-        self._warm_task: asyncio.Task | None = None
-        self._refresh_task: asyncio.Task | None = None
+        self._warm_task: asyncio.Task[DnaError | None] | None = None
+        self._refresh_task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------ 数据源选择
 
     @property
     def active_source(self) -> str:
         """当前实际使用的数据源（给指令 / 状态展示用）。"""
-        if self.mode == MODE_API or self.pack is None:
+        if self.mode == MODE_API or (self.mode == MODE_AUTO and self.pack is None):
             return MODE_API
 
-        if self.pack.is_ready():
+        if self.pack is not None and self.pack.is_ready():
             return MODE_PACK
 
-        return self.mode
+        return MODE_PACK if self.mode == MODE_PACK else MODE_API
 
     def status(self) -> dict:
         """数据源状态摘要。"""
@@ -118,7 +120,7 @@ class DnaGateway:
             await asyncio.sleep(60)
             self.start_warmup()
 
-    async def _warm_pack(self, force: bool = False) -> None:
+    async def _warm_pack(self, force: bool = False) -> DnaError | None:
         """后台检查或下载数据包，失败只记日志并保留旧包。"""
         assert self.pack is not None
         try:
@@ -130,20 +132,13 @@ class DnaGateway:
                 )
             else:
                 self._log.info("DNA Builder 数据包已就绪：%s", self.pack.status())
-        except Exception as exc:  # noqa: BLE001 - 后台任务不应抛到事件循环
-            if not self.pack.last_error:
-                self.pack.last_error = error_detail(exc)
-                self.pack._save_state()
+        except Exception as exc:
             self._log.exception(
-                "DNA Builder 数据包检查或下载失败：%s", self.pack.last_error
+                "DNA Builder 数据包检查或下载失败：%s",
+                self.pack.last_error or error_detail(exc),
             )
-
-    def _should_use_pack(self) -> bool:
-        """本次调用是否走本地数据包。"""
-        if self.pack is None or self.mode == MODE_API:
-            return False
-
-        return self.pack.is_ready()
+            return exc if isinstance(exc, DnaError) else DnaError(error_detail(exc))
+        return None
 
     async def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         """
@@ -153,28 +148,34 @@ class DnaGateway:
         @param args: 位置参数
         @param kwargs: 关键字参数
         @return: 后端返回值
-        @raises DnaError: 两个后端都失败时抛出在线查询侧的错误
+        @raises DnaError: 两个后端都失败时优先报告本地错误
         """
         pack_error: DnaError | None = None
 
-        if (
-            self.pack is not None
-            and self.mode == MODE_PACK
-            and not self.pack.is_ready()
-        ):
-            await self.pack.ensure()  # 失败直接抛出，提示用户数据包不可用
-
-        if self._should_use_pack():
+        if self.mode == MODE_PACK:
+            if self.pack is None:
+                raise DnaError("本地数据包未配置")
+            if not self.pack.is_ready():
+                self.start_warmup()
+                if self._warm_task is not None:
+                    error = await asyncio.shield(self._warm_task)
+                    if error is not None and not self.pack.is_ready():
+                        raise DnaError(str(error)) from error
+                else:
+                    await self.pack.ensure()
+                if not self.pack.is_ready():
+                    raise DnaError(self.pack.last_error or "本地数据包暂不可用")
             self.start_warmup()
+            return await getattr(self.pack, method)(*args, **kwargs)
+
+        if self.mode == MODE_AUTO and self.pack is not None:
             try:
-                return await getattr(self.pack, method)(*args, **kwargs)
+                self.start_warmup()
+                if self.pack.is_ready():
+                    return await getattr(self.pack, method)(*args, **kwargs)
             except DnaError as exc:
                 pack_error = exc
-                if self.mode == MODE_PACK:
-                    raise
                 self._log.warning("本地数据包查询失败，回退在线查询：%s", exc)
-        else:
-            self.start_warmup()
 
         try:
             return await getattr(self.api, method)(*args, **kwargs)

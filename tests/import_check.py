@@ -13,13 +13,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sys
 import types
 from pathlib import Path
 
-import jsonschema
-from pydantic.dataclasses import dataclass
+import httpx
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 
@@ -56,6 +56,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 def install_astrbot_stubs() -> None:
     """构造最小可用的 astrbot 桩件（接口形状与真实实现一致）。"""
+    from pydantic.dataclasses import dataclass
 
     @dataclass
     class ToolSchema:
@@ -167,8 +168,39 @@ class FakeContext:
         self.registered.extend(tools)
 
 
+def respond(request: httpx.Request) -> httpx.Response:
+    payload = json.loads(request.content)
+    query = payload["query"]
+    variables = payload["variables"]
+    if "gameDataModules" in query:
+        data = {"gameDataModules": [{"id": "char", "label": "角色"}]}
+    elif "gameDataSets" in query:
+        data = {"gameDataSets": [{"id": "char", "module": "char", "count": 2}]}
+    elif "gameDataRecord" in query:
+        records = {
+            ("char", "1101"): {"名称": "贝蕾妮卡"},
+            ("questchain", "100101"): {"name": "测试任务"},
+            ("storysummary", "100101"): {"value": "贝蕾妮卡的测试剧情"},
+        }
+        key = variables["key"]
+        value = records.get((variables["dataset"], key))
+        data = {"gameDataRecord": {"key": key, "data": value} if value else None}
+    else:
+        dataset = variables["input"]["dataset"]
+        rows = {
+            "char": [{"key": "1102", "data": {"名称": "芙罗拉"}}],
+            "storysummary": [{"key": "100101", "data": {"value": "贝蕾妮卡的测试剧情"}}],
+        }.get(dataset, [])
+        data = {"gameData": {"dataset": dataset, "total": len(rows), "items": rows}}
+    return httpx.Response(200, json={"data": data})
+
+
 async def main() -> int:
-    install_astrbot_stubs()
+    try:
+        install_astrbot_stubs()
+    except ImportError as exc:
+        print(f"SKIP  插件装配需要 pydantic：{exc}")
+        return 0
 
     import importlib
 
@@ -180,8 +212,8 @@ async def main() -> int:
     module = importlib.import_module(f"{PACKAGE_NAME}.main")
 
     context = FakeContext()
-    # data_source=api：只验证装配与指令，测试期间不去下载 20MB 数据包
     plugin = module.DnaBuilderPlugin(context, {"timeout": 30, "data_source": "api"})
+    plugin.api._http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
 
     check("插件构造", plugin is not None)
     check("注册了 2 个指令", sorted(HANDLERS) == ["dna", "螺旋"], str(sorted(HANDLERS)))
@@ -197,15 +229,20 @@ async def main() -> int:
     )
 
     # 工具基类会用 jsonschema 校验 parameters（真实 AstrBot 同样会校验）
-    ok = True
-    for tool in context.registered:
+    skipped = 0
+    try:
+        import jsonschema
+    except ImportError:
+        print("SKIP  工具 parameters 的 JSON Schema 校验（缺少 jsonschema）")
+        skipped += 1
+    else:
         try:
-            jsonschema.Draft202012Validator.check_schema(tool.parameters)
-        except Exception as exc:  # noqa: BLE001
-            ok = False
+            for tool in context.registered:
+                jsonschema.Draft202012Validator.check_schema(tool.parameters)
+        except jsonschema.SchemaError as exc:
             check(f"工具 {tool.name} parameters 合法", False, str(exc))
-    if ok:
-        check("工具 parameters 通过 JSON Schema 校验", True)
+        else:
+            check("工具 parameters 通过 JSON Schema 校验", True)
 
     check("工具类型正确", all(hasattr(t, "call") for t in context.registered))
 
@@ -254,6 +291,7 @@ async def main() -> int:
     print(
         f"共 {len(RESULTS)} 项，通过 {len(RESULTS) - len(failed)} 项"
         + (f"，失败：{failed}" if failed else "")
+        + (f"，跳过 {skipped} 项" if skipped else "")
     )
 
     return 1 if failed else 0

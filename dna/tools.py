@@ -24,7 +24,7 @@ except Exception:  # pragma: no cover - 离线自测环境没有 astrbot
     ToolExecResult = Any  # type: ignore[misc]
 
 from . import render, story
-from .client import ALLOWED_FILTER_OPS, DnaError, clip
+from .client import ALLOWED_FILTER_OPS, DnaError, clip, public_error
 
 RELATED_STORY_DATASETS = {"char", "npc"}
 """这些数据集只装数值与设定，人物的档案 / 语音 / 剧情在别的表里，返回时提醒一句。"""
@@ -41,9 +41,9 @@ def _text(client: Any, content: str) -> str:
     return clip(content, client.max_chars)
 
 
-def _error(exc: Exception) -> str:
+def _error(client: Any, exc: Exception) -> str:
     """把异常转成模型能读懂、并且知道怎么改的提示。"""
-    return f"查询失败：{exc}"
+    return _text(client, f"查询失败：{public_error(str(exc))}")
 
 
 def _as_int(value: Any, default: int, low: int, high: int) -> int:
@@ -129,7 +129,7 @@ class DnaListModulesTool(FunctionTool):
             modules = await self.client.modules()
             datasets = await self.client.datasets()
         except DnaError as exc:
-            return _error(exc)
+            return _error(self.client, exc)
 
         return _text(
             self.client,
@@ -219,7 +219,7 @@ class DnaSearchDataTool(FunctionTool):
                 offset=_as_int(kwargs.get("offset"), 0, 0, 100000),
             )
         except DnaError as exc:
-            return _error(exc)
+            return _error(self.client, exc)
 
         content = render.render_page(page, str_limit=240, list_limit=6)
         if dataset in RELATED_STORY_DATASETS:
@@ -264,7 +264,7 @@ class DnaGetEntryTool(FunctionTool):
     async def call(self, context: Any = None, **kwargs: Any) -> ToolExecResult:
         key = str(kwargs.get("key") or "").strip()
         if not key:
-            return "请提供 key（可先用 dna_search_data 搜索）。"
+            return _text(self.client, "请提供 key（可先用 dna_search_data 搜索）。")
 
         try:
             dataset, _ = await self.client.resolve_dataset(
@@ -274,7 +274,7 @@ class DnaGetEntryTool(FunctionTool):
                 dataset, key, fields=_as_str_list(kwargs.get("fields")) or None
             )
         except DnaError as exc:
-            return _error(exc)
+            return _error(self.client, exc)
 
         return _text(
             self.client,
@@ -314,7 +314,7 @@ class DnaListFieldValuesTool(FunctionTool):
     async def call(self, context: Any = None, **kwargs: Any) -> ToolExecResult:
         field = str(kwargs.get("field") or "").strip()
         if not field:
-            return "请提供 field（字段名）。"
+            return _text(self.client, "请提供 field（字段名）。")
 
         try:
             dataset, _ = await self.client.resolve_dataset(
@@ -326,9 +326,12 @@ class DnaListFieldValuesTool(FunctionTool):
             if not values:
                 names = await self.client.field_names(dataset)
 
-                return f"数据集 {dataset} 的字段 {field} 没有取值统计。该数据集可用字段：{'、'.join(names)}"
+                return _text(
+                    self.client,
+                    f"数据集 {dataset} 的字段 {field} 没有取值统计。该数据集可用字段：{'、'.join(names)}",
+                )
         except DnaError as exc:
-            return _error(exc)
+            return _error(self.client, exc)
 
         return _text(
             self.client,
@@ -381,7 +384,7 @@ class DnaSearchStoryTool(FunctionTool):
                 limit=_as_int(kwargs.get("limit"), 4, 1, 10),
             )
         except DnaError as exc:
-            return _error(exc)
+            return _error(self.client, exc)
 
         return _text(self.client, content)
 
@@ -423,7 +426,7 @@ class DnaReadStoryTool(FunctionTool):
                 max_dialogues=_as_int(kwargs.get("max_dialogues"), 12, 1, 40),
             )
         except DnaError as exc:
-            return _error(exc)
+            return _error(self.client, exc)
 
         return _text(self.client, content)
 

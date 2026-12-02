@@ -1,61 +1,186 @@
-"""
-官方数据包本地后端。
-
-DNA Builder 的桌面版 / 移动端并不逐条在线查询，而是下载一份官方数据包（zip 内是
-msgpack 编好的各模块数据），本地解码后离线查询。本插件复刻这条路径：
-
-1. `GET {base}/versions.json` 取版本列表（几 KB，用来判断要不要更新）；
-2. 下载 `{base}/{version}.zip`（约 22 MB，Cloudflare CDN），落到插件数据目录缓存；
-3. 按需解出 `modules/<模块>.data.msgpack`，归一成记录表后本地检索。
-
-好处是查询不再请求在线服务（只有版本检查与偶尔的数据包下载，走的是 CDN），
-代价是数据新鲜度以数据包发布为准（官方发版很勤，实测当天就有新包）。
-解码实测：char 1.7ms、questchain 1.2ms、quest 31ms/20MB，完全够用。
-"""
+"""官方数据包的下载、验证、缓存与本地查询。"""
 
 from __future__ import annotations
 
 import asyncio
+import errno
+import io
 import json
+import math
+import ntpath
+import os
 import re
+import stat
+import struct
+import tempfile
 import time
 import zipfile
+import zlib
 from collections import OrderedDict
-from pathlib import Path
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path, PureWindowsPath
+from threading import Event, RLock
 from typing import Any
+from urllib.parse import quote
 
 import httpx
+import msgpack
 
-from .client import DnaError
+from .client import DnaError, bounded_chunks, normalize_max_chars, read_bounded
 from .labels import HEAVY_MODULES, module_label
 from .store import LocalDataset, normalize
 
 DEFAULT_PACK_BASE_URL = "https://cdn.dobapp.cc/data-pack/"
-"""官方数据包 CDN 基址（与 DOB 客户端一致，可在配置里覆盖成自建镜像）。"""
-
-USER_AGENT = "astrbot-plugin-dna-builder/1.2.5 (+https://github.com/yuease/astrbot_plugin_dna_builder)"
+USER_AGENT = "astrbot-plugin-dna-builder/1.2.6 (+https://github.com/yuease/astrbot_plugin_dna_builder)"
 
 MANIFEST_FILE = "manifest.json"
 VERSIONS_FILE = "versions.json"
 STATE_FILE = "state.json"
-
+STATE_LOCK_TIMEOUT = 30.0
+STATE_IO_ATTEMPTS = 5
+STATE_IO_RETRY_DELAY = 0.02
 MODULE_CACHE_SIZE = 4
-"""解码后的模块值缓存个数（超出按 LRU 淘汰）。"""
-
 DATASET_CACHE_SIZE = 12
-"""归一化后的数据集缓存个数。"""
-
+ZIP_MEMBER_LIMIT = 4096
+MANIFEST_LIMIT = 8 << 20
+VERSIONS_LIMIT = 2 << 20
 _LOCALE_SUFFIXES = ("en", "fr", "jp", "kr", "tc")
+_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_IDENTITY = {"Accept-Encoding": "identity"}
+_ZIP_ERRORS = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    EOFError,
+    zipfile.BadZipFile,
+    zlib.error,
+)
+_ZIP_DIRECTORY_HEADER = struct.Struct("<4s24xHHH12x")
+_ZIP_DIRECTORY_SIGNATURE = b"PK\x01\x02"
+
+IndexEntry = tuple[str, str, str, int | None]
+FileStamp = tuple[int, int, int, int]
+_windows_reserved = getattr(
+    ntpath, "isreserved", lambda name: PureWindowsPath(name).is_reserved()
+)
+
+
+class _ZipFileReader(io.BufferedReader):
+    """在 ZipFile 一次读入中央目录前，按实际目录条目计数。"""
+
+    checking_directory = True
+
+    def read(self, size: int = -1) -> bytes:
+        if self.checking_directory and size >= _ZIP_DIRECTORY_HEADER.size:
+            start = self.tell()
+            signature = super().read(4)
+            self.seek(start)
+            if signature == _ZIP_DIRECTORY_SIGNATURE:
+                try:
+                    self._check_directory(size)
+                finally:
+                    self.seek(start)
+        return super().read(size)
+
+    def _check_directory(self, size: int) -> None:
+        count = 0
+        while size:
+            if count >= ZIP_MEMBER_LIMIT:
+                raise DnaError("数据包 ZIP 成员数超过上限")
+            header = super().read(_ZIP_DIRECTORY_HEADER.size)
+            if len(header) < _ZIP_DIRECTORY_HEADER.size:
+                raise DnaError("数据包 ZIP 中央目录不完整")
+            signature, name_size, extra_size, comment_size = (
+                _ZIP_DIRECTORY_HEADER.unpack(header)
+            )
+            extra = name_size + extra_size + comment_size
+            size -= _ZIP_DIRECTORY_HEADER.size + extra
+            if signature != _ZIP_DIRECTORY_SIGNATURE or size < 0:
+                raise DnaError("数据包 ZIP 中央目录结构不合法")
+            self.seek(extra, os.SEEK_CUR)
+            count += 1
+
+
+@dataclass
+class _PackData:
+    """一个已选定的版本及其查询缓存，ZIP 句柄仅在读取期间打开。"""
+
+    version: str
+    path: Path
+    manifest: dict
+    stamp: FileStamp
+    verified: bool = False
+    index: dict[str, IndexEntry] | None = None
+    duplicates: set[str] = field(default_factory=set)
+    modules: OrderedDict[str, dict] = field(default_factory=OrderedDict)
+    datasets: OrderedDict[str, LocalDataset] = field(default_factory=OrderedDict)
 
 
 def error_detail(exc: Exception) -> str:
-    """保留异常类型，避免 AssertionError / TimeoutError 等空消息丢失原因。"""
+    """保留异常类型，避免空消息丢失原因。"""
     message = str(exc).strip()
     return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
 
 
+def _version_id(value: Any) -> str:
+    if (
+        not isinstance(value, str)
+        or not _VERSION.fullmatch(value)
+        or ".." in value
+        or _windows_reserved(f"{value}.zip")
+    ):
+        raise DnaError("数据包版本号不合法")
+    return value
+
+
+def _checked_at(value: Any) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return result if math.isfinite(result) and 0 <= result <= time.time() + 60 else 0.0
+
+
+def _as_text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _build_time(value: Any) -> float | None:
+    if isinstance(value, str):
+        try:
+            date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if date.tzinfo is not None:
+                return date.timestamp()
+        except (ValueError, OSError, OverflowError):
+            pass
+    return None
+
+
+async def _settle_worker(task: asyncio.Task) -> None:
+    """等待后台线程关闭文件，即使调用方再次取消也不遗留句柄。"""
+    while True:
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                return
+        except Exception:
+            return
+        else:
+            return
+
+
+class _StateLockTimeout(DnaError):
+    """另一个进程仍持有缓存锁。"""
+
+
 class DnaPack:
-    """官方数据包的下载、缓存与查询实现（行为与 DnaClient 对齐）。"""
+    """官方数据包后端，提供和在线查询一致的接口。"""
 
     def __init__(
         self,
@@ -67,24 +192,18 @@ class DnaPack:
         max_chars: int = 2600,
         proxy: str = "",
     ) -> None:
-        """
-        @param cache_dir: 数据包缓存目录（插件数据目录下）
-        @param base_url: 数据包 CDN 基址
-        @param timeout: 单次请求超时（秒）
-        @param refresh_hours: 间隔多久去检查一次新版本
-        @param max_mb: 允许下载的数据包体积上限（MB）
-        @param max_chars: 单次工具返回字符上限（与在线查询后端保持一致）
-        @param proxy: 可选 HTTP 代理，与在线查询使用相同配置
-        """
         self.base = (base_url or DEFAULT_PACK_BASE_URL).rstrip("/") + "/"
-        self.cache_dir = Path(cache_dir)
+        self.cache_dir = Path(cache_dir).resolve()
         self.timeout = max(5.0, float(timeout or 60.0))
-        self.refresh_hours = max(0.0, float(12.0 if refresh_hours is None else refresh_hours))
-        self.max_bytes = max(1, int(max_mb or 128)) * 1024 * 1024
-        self.max_chars = max(500, int(max_chars or 2600))
+        self.refresh_hours = max(
+            0.0, float(12.0 if refresh_hours is None else refresh_hours)
+        )
+        self.max_bytes = max(1, int(max_mb or 128)) * 1048576
+        self.max_chars = normalize_max_chars(max_chars)
         self.proxy = (proxy or "").strip()
 
         self.version = ""
+        self.previous_version = ""
         self.built_at = ""
         self.package_file = ""
         self.checked_at = 0.0
@@ -92,85 +211,223 @@ class DnaPack:
         self.update_stage = ""
 
         self._http: httpx.AsyncClient | None = None
-        self._manifest_cache: dict | None = None
-        self._zip: zipfile.ZipFile | None = None
-        self._modules: OrderedDict[str, dict] = OrderedDict()
-        self._datasets: OrderedDict[str, LocalDataset] = OrderedDict()
-        self._dataset_index: dict[str, tuple[str, str, str, int]] | None = None
-        self._counts: dict[str, int | None] = {}
+        self._data: _PackData | None = None
+        self._bad_archive: tuple[str, FileStamp] | None = None
+        self._state_stamp: FileStamp | None = None
         self._lock = asyncio.Lock()
-
+        self._cache_lock = RLock()
         self._load_state()
 
     # ------------------------------------------------------------ 缓存与状态
 
+    def _safe_path(self, path: Path) -> Path:
+        """缓存操作只能接触缓存根目录内的文件。"""
+        try:
+            resolved = path.resolve()
+            root = self.cache_dir.resolve()
+            symlink = path.is_symlink()
+        except (OSError, RuntimeError) as exc:
+            raise DnaError("无法解析数据包缓存路径") from exc
+        if root != self.cache_dir or root not in resolved.parents or symlink:
+            raise DnaError("数据包缓存路径越界")
+        return resolved
+
+    def _stamp(self, path: Path) -> FileStamp | None:
+        try:
+            info = self._safe_path(path).stat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise DnaError("数据包缓存目标不是普通文件")
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+    def _version_path(self, version: str) -> Path:
+        return self._safe_path(self.cache_dir / f"{_version_id(version)}.zip")
+
     @property
     def zip_path(self) -> Path:
-        """当前版本数据包的本地路径。"""
-        return self.cache_dir / f"{self.version or 'pack'}.zip"
+        return self._version_path(self.version or "pack")
+
+    def _read_state(self) -> dict:
+        path = self.cache_dir / STATE_FILE
+        for attempt in range(STATE_IO_ATTEMPTS):
+            try:
+                state = json.loads(self._safe_path(path).read_text(encoding="utf-8"))
+            except PermissionError:
+                if attempt + 1 == STATE_IO_ATTEMPTS:
+                    raise
+                time.sleep(STATE_IO_RETRY_DELAY)
+            except (OSError, ValueError, RecursionError):
+                return {}
+            else:
+                return state if isinstance(state, dict) else {}
+        return {}
+
+    def _state_version(self, state: dict, key: str) -> str:
+        try:
+            value = _version_id(state.get(key))
+            self._version_path(value)
+        except DnaError:
+            return ""
+        return value
 
     def _load_state(self) -> None:
-        """启动时读取本地状态；数据包完好就直接进入就绪状态。"""
+        """校验状态及 ZIP 结构，活动包损坏时尝试上一个已验证的版本。"""
+        self._clean_temporary_files()
         try:
-            state = json.loads(
-                (self.cache_dir / STATE_FILE).read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
+            stamp = self._stamp(self.cache_dir / STATE_FILE)
+            state = self._read_state()
+        except PermissionError:
             return
+        active = self._state_version(state, "version")
+        previous = self._state_version(state, "previousVersion")
+        data = self._available_data(active)
+        if data is None:
+            data = self._available_data(previous)
+            previous = ""
+        self._activate(data, previous, state)
+        self._state_stamp = stamp
 
-        self.version = str(state.get("version") or "")
-        self.built_at = str(state.get("builtAt") or "")
-        self.package_file = str(state.get("packageFile") or "")
-        self.checked_at = float(state.get("checkedAt") or 0)
-        self.last_error = str(state.get("lastError") or "")
-
-        if self.version and not self.zip_path.exists():
-            self.version = ""
-
-    def _save_state(self) -> None:
-        """把版本信息写回磁盘（失败不影响使用）。"""
+    def _available_data(self, version: str) -> _PackData | None:
+        if not version:
+            return None
         try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            (self.cache_dir / STATE_FILE).write_text(
-                json.dumps(
-                    {
-                        "version": self.version,
-                        "builtAt": self.built_at,
-                        "packageFile": self.package_file,
-                        "checkedAt": self.checked_at,
-                        "lastError": self.last_error,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
+            path = self._version_path(version)
+            stamp = self._stamp(path)
+            if not stamp or self._bad_archive == (version, stamp):
+                return None
+            data = self._data
+            if data is not None and data.version == version and data.stamp == stamp:
+                return data
+            return self._inspect(path, version)
+        except (OSError, DnaError):
+            return None
+
+    def _activate(self, data: _PackData | None, previous: str, state: dict) -> None:
+        self._data = data
+        self.version = data.version if data else ""
+        self.previous_version = previous if data and previous != data.version else ""
+        self.built_at = _as_text(
+            (data.manifest.get("builtAt") if data else "")
+            or (
+                state.get("builtAt")
+                if self.version and self.version == state.get("version")
+                else ""
+            )
+        )
+        self.package_file = (
+            _as_text(state.get("packageFile"))
+            if self.version == state.get("version")
+            else ""
+        )
+        self.checked_at = _checked_at(state.get("checkedAt"))
+        self.last_error = _as_text(state.get("lastError"))
+
+    def _temporary_file(self, prefix: str, suffix: str) -> Path:
+        prefix = f"{prefix}.{os.getpid()}."
+        self._safe_path(self.cache_dir / f"{prefix}check{suffix}")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=self.cache_dir)
+        os.close(fd)
+        return self._safe_path(Path(name))
+
+    @contextmanager
+    def _state_lock(self, cancelled: Event) -> Iterator[bool]:
+        """跨进程串行化缓存事务。仅在线程中等待文件锁。"""
+        path = self._safe_path(self.cache_dir / ".state.lock")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        with self._safe_path(path).open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+
+                def acquire() -> None:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+
+                def release() -> None:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                def acquire() -> None:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def release() -> None:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+
+            deadline = time.monotonic() + STATE_LOCK_TIMEOUT
+            while not cancelled.is_set():
+                if time.monotonic() >= deadline:
+                    raise _StateLockTimeout("等待数据包缓存锁超时")
+                try:
+                    acquire()
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 and not cancelled.is_set():
+                        raise _StateLockTimeout("等待数据包缓存锁超时") from exc
+                    cancelled.wait(min(0.05, max(0.0, remaining)))
+                else:
+                    try:
+                        yield True
+                    finally:
+                        release()
+                    return
+            yield False
+
+    def _save_state(self, state: dict, cancelled: Event) -> bool:
+        """持有文件锁时，将完整状态原子替换到磁盘。"""
+        for key in ("version", "previousVersion"):
+            if state[key]:
+                self._version_path(state[key])
+        tmp = self._temporary_file("state", ".tmp")
+        try:
+            self._safe_path(tmp).write_text(
+                json.dumps(state, ensure_ascii=False, indent=2, allow_nan=False),
                 encoding="utf-8",
             )
-        except OSError as exc:
-            self.last_error = f"写入状态失败：{exc}"
+            source = self._safe_path(tmp)
+            destination = self._safe_path(self.cache_dir / STATE_FILE)
+            for attempt in range(STATE_IO_ATTEMPTS):
+                if cancelled.is_set():
+                    return False
+                try:
+                    os.replace(source, destination)
+                except PermissionError:
+                    if attempt + 1 == STATE_IO_ATTEMPTS:
+                        raise
+                    cancelled.wait(STATE_IO_RETRY_DELAY)
+                else:
+                    return True
+            return False
+        finally:
+            with suppress(OSError, DnaError):
+                self._safe_path(tmp).unlink(missing_ok=True)
 
     def is_ready(self) -> bool:
-        """数据包是否已就绪（本地有包且 manifest 可读）。"""
-        if not self.version:
+        """活动版本是否存在；结构验证由启动恢复或查询线程完成。"""
+        version = self.version
+        if not version:
             return False
-
         try:
-            return MANIFEST_FILE in self._open_zip().namelist()
-        except (OSError, zipfile.BadZipFile):
-            self.version = ""
-
+            stamp = self._stamp(self._version_path(version))
+        except OSError:
             return False
+        return bool(stamp and stamp[2] and self._bad_archive != (version, stamp))
 
     def status(self) -> dict:
-        """给指令 / 日志用的状态摘要。"""
-        size = (
-            self.zip_path.stat().st_size
-            if self.version and self.zip_path.exists()
-            else 0
-        )
-
+        """给指令和日志用的状态摘要。"""
+        version = self.version
+        try:
+            size = self._version_path(version).stat().st_size if version else 0
+        except OSError:
+            size = 0
         return {
             "ready": self.is_ready(),
-            "version": self.version,
+            "version": version,
+            "previousVersion": self.previous_version,
             "builtAt": self.built_at,
             "checkedAt": self.checked_at,
             "cacheDir": str(self.cache_dir),
@@ -180,88 +437,98 @@ class DnaPack:
         }
 
     async def _client(self) -> httpx.AsyncClient:
-        """懒加载 HTTP 客户端。"""
         if self._http is None or self._http.is_closed:
             self._http = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout),
                 headers={"User-Agent": USER_AGENT},
-                follow_redirects=True,
+                follow_redirects=False,
                 proxy=self.proxy or None,
             )
-
         return self._http
 
     async def aclose(self) -> None:
-        """释放连接与 zip 句柄。"""
         if self._http is not None and not self._http.is_closed:
             await self._http.aclose()
         self._http = None
 
-        if self._zip is not None:
-            try:
-                self._zip.close()
-            except Exception:  # noqa: BLE001 - 关闭失败无需影响插件卸载
-                pass
-            self._zip = None
-
     # -------------------------------------------------------- 版本检查与下载
 
+    def needs_update(self) -> bool:
+        ready = self.is_ready()
+        interval = self.refresh_hours * 3600
+        elapsed = time.time() - self.checked_at
+        if elapsed < 0:
+            return True
+        if self.last_error and (not ready or interval > 0):
+            return elapsed >= min(interval or 300, 300)
+        return not ready or (interval > 0 and elapsed >= interval)
+
     async def ensure(self, force: bool = False) -> bool:
-        """
-        确保本地数据包可用：必要时检查新版本并下载。
-
-        @param force: 忽略刷新间隔，强制检查
-        @return: 是否可用
-        @raises DnaError: 本地没有包且无法下载时抛出（调用方据此回退在线查询）
-        """
+        """按需更新。更新失败时继续使用活动包，冷启动失败则报错。"""
         async with self._lock:
-            if self.is_ready() and not force and not self._need_check():
-                return True
+            if not force and not self.needs_update():
+                if self.is_ready():
+                    return True
+                raise DnaError(self.last_error or "数据包暂不可用，请稍后重试")
 
-            # 失败也记录本次尝试，避免后续每次查询都重试网络请求。
-            self.checked_at = time.time()
+            self.update_stage = "获取版本清单"
+            observed = {}
             try:
-                self.update_stage = "获取版本清单"
+                observed = await asyncio.to_thread(self._read_state)
                 versions = await self._fetch_versions()
                 latest = versions[0]
-
-                if latest.get("version") != self.version or not self.is_ready():
-                    await self._install(latest)
-                self.last_error = ""
-            except Exception as exc:  # 记录所有异常；未知异常继续抛给网关输出堆栈
-                self.last_error = f"{self.update_stage}失败：{error_detail(exc)}"
-                if (
-                    not isinstance(exc, (DnaError, httpx.HTTPError, OSError))
-                    or not self.is_ready()
+                if latest["version"] != self.version or not self.is_ready():
+                    await self._install(latest, observed, versions)
+                else:
+                    await self._commit_async(observed)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error = f"{self.update_stage}失败：{error_detail(exc)}"
+                if isinstance(exc, _StateLockTimeout):
+                    self.checked_at = time.time()
+                    self.last_error = error
+                else:
+                    try:
+                        await self._commit_async(observed, error=error)
+                    except (OSError, DnaError) as state_error:
+                        self.checked_at = time.time()
+                        self.last_error = (
+                            f"{error}；写入状态失败：{error_detail(state_error)}"
+                        )
+                if not self.is_ready() or not isinstance(
+                    exc, (DnaError, httpx.HTTPError, OSError)
                 ):
-                    raise DnaError(self.last_error) from exc
+                    raise DnaError(self.last_error or error) from exc
             finally:
                 self.update_stage = ""
-                self._save_state()
-
             return True
 
-    def needs_update(self) -> bool:
-        """是否需要首次下载或到了更新检查时间。"""
-        return not self.is_ready() or self._need_check()
-
-    def _need_check(self) -> bool:
-        """是否到了下一次版本检查时间。"""
-        if self.refresh_hours <= 0:
-            return False
-
-        interval = self.refresh_hours * 3600
-        if self.last_error:
-            interval = min(interval, 300)  # 失败后五分钟重试，不再等待完整的十二小时
-        return time.time() - self.checked_at > interval
+    @staticmethod
+    def _package_name(value: Any) -> str:
+        if (
+            not isinstance(value, str)
+            or any(char in value for char in ("\\", ":", "?", "#", "%"))
+            or any(not char.isprintable() for char in value)
+            or any(segment in ("", ".", "..") for segment in value.split("/"))
+        ):
+            raise DnaError("数据包 packageFile 必须是安全的相对文件名")
+        return value
 
     async def _fetch_versions(self) -> list[dict]:
-        """取版本列表（最新在前）。"""
         client = await self._client()
-
         for attempt in range(3):
             try:
-                response = await client.get(f"{self.base}{VERSIONS_FILE}")
+                async with client.stream(
+                    "GET", f"{self.base}{VERSIONS_FILE}", headers=_IDENTITY
+                ) as response:
+                    if response.status_code != 200:
+                        raise DnaError(
+                            f"数据包版本列表返回 HTTP {response.status_code}"
+                        )
+                    body = await read_bounded(
+                        response, VERSIONS_LIMIT, "数据包版本列表"
+                    )
                 break
             except httpx.HTTPError as exc:
                 if attempt == 2:
@@ -270,132 +537,334 @@ class DnaPack:
                     ) from exc
                 await asyncio.sleep(0.5 * (attempt + 1))
 
-        if response.status_code != 200:
-            raise DnaError(f"数据包版本列表返回 HTTP {response.status_code}")
-
         try:
-            versions = response.json()
-        except ValueError as exc:
+            versions = json.loads(body)
+        except (ValueError, RecursionError) as exc:
             raise DnaError("数据包版本列表不是合法 JSON") from exc
-
         if not isinstance(versions, list) or not versions:
             raise DnaError("数据包版本列表为空")
-
+        for entry in versions:
+            if not isinstance(entry, dict):
+                raise DnaError("数据包版本信息不是对象")
+            version = _version_id(entry.get("version"))
+            self._package_name(entry.get("packageFile", f"{version}.zip"))
         return versions
 
-    async def _install(self, latest: dict) -> None:
-        """下载并安装某个版本的数据包。"""
-        version = str(latest.get("version") or "")
-        package_file = str(latest.get("packageFile") or f"{version}.zip")
-        if not version:
-            raise DnaError("数据包版本信息缺少 version 字段")
-
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        target = self.cache_dir / f"{version}.zip"
-        url = f"{self.base}{package_file}"
-
-        if not target.exists() or target.stat().st_size == 0:
-            self.update_stage = f"下载数据包 v{version}"
-            size = await self._download(url, target)
-            if size > self.max_bytes:
-                target.unlink(missing_ok=True)
-                raise DnaError(
-                    f"数据包体积 {size / 1048576:.1f}MB 超过上限，已放弃下载"
+    async def _install(
+        self, latest: dict, observed: dict, versions: list[dict]
+    ) -> None:
+        version = _version_id(latest.get("version"))
+        package_file = self._package_name(latest.get("packageFile", f"{version}.zip"))
+        target = self._version_path(version)
+        part: Path | None = None
+        try:
+            candidate = None
+            stamp = self._stamp(target)
+            if stamp and stamp[2]:
+                self.update_stage = f"校验数据包 v{version}"
+                with suppress(DnaError):
+                    candidate = await self._validate_candidate(target, version)
+            if candidate is None:
+                self.update_stage = f"下载数据包 v{version}"
+                part = self._temporary_file(version, ".part")
+                await self._download(
+                    f"{self.base}{quote(package_file, safe='/')}", part
                 )
 
-        self.update_stage = f"校验数据包 v{version}"
-        manifest = self._read_manifest(target)
-        if not manifest:
-            target.unlink(missing_ok=True)
-            raise DnaError("数据包缺少 manifest.json，可能下载不完整")
+                self.update_stage = f"校验数据包 v{version}"
+                candidate = await self._validate_candidate(part, version)
+            self.update_stage = f"安装数据包 v{version}"
+            await self._commit_async(
+                observed,
+                candidate=candidate,
+                part=part,
+                latest=latest,
+                versions=versions,
+            )
+        finally:
+            if part is not None:
+                with suppress(OSError, DnaError):
+                    self._safe_path(part).unlink(missing_ok=True)
 
-        # 切换版本：清掉旧句柄与缓存
-        if self._zip is not None:
+    async def _validate_candidate(self, path: Path, version: str) -> _PackData:
+        validation = asyncio.create_task(
+            asyncio.to_thread(self._candidate, path, version)
+        )
+        try:
+            return await asyncio.shield(validation)
+        except asyncio.CancelledError:
+            # Windows 关闭校验线程的短句柄之后，才能回收下载文件。
+            await _settle_worker(validation)
+            raise
+
+    async def _commit_async(self, observed: dict, **kwargs: Any) -> None:
+        cancelled = Event()
+        task = asyncio.create_task(
+            asyncio.to_thread(self._commit, observed, cancelled, **kwargs)
+        )
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled.set()
+            await _settle_worker(task)
+            raise
+
+    def _commit(
+        self,
+        observed: dict,
+        cancelled: Event,
+        *,
+        candidate: _PackData | None = None,
+        part: Path | None = None,
+        latest: dict | None = None,
+        versions: list[dict] | None = None,
+        error: str = "",
+    ) -> None:
+        with self._state_lock(cancelled) as locked:
+            if not locked or cancelled.is_set():
+                return
+            disk = self._read_state()
+            disk_version = self._state_version(disk, "version")
+            previous = self._state_version(disk, "previousVersion")
+            active = self._available_data(disk_version) or self._available_data(
+                previous
+            )
+            if active is None:
+                active = self._available_data(self.version)
+            peer_committed = (
+                active
+                and disk_version != self._state_version(observed, "version")
+                and active.version == disk_version
+            )
+
+            latest = latest or {}
+            package_file = (
+                disk.get("packageFile")
+                if active and active.version == disk_version
+                else self.package_file
+            )
+            built_at = (
+                disk.get("builtAt")
+                if active and active.version == disk_version
+                else self.built_at
+            ) or ""
+            if (
+                candidate is not None
+                and active is not None
+                and candidate.version != active.version
+            ):
+                order = {
+                    entry["version"]: index
+                    for index, entry in enumerate(versions or [])
+                }
+                active_time = _build_time(active.manifest.get("builtAt") or built_at)
+                candidate_time = _build_time(
+                    candidate.manifest.get("builtAt") or latest.get("builtAt")
+                )
+                active_rank = order.get(active.version)
+                candidate_rank = order.get(candidate.version)
+                older_by_rank = (
+                    active_rank is not None
+                    and candidate_rank is not None
+                    and active_rank < candidate_rank
+                )
+                newer_by_rank = (
+                    active_rank is not None
+                    and candidate_rank is not None
+                    and candidate_rank < active_rank
+                )
+                older_by_time = (
+                    active_time is not None
+                    and candidate_time is not None
+                    and candidate_time < active_time
+                )
+                newer_by_time = (
+                    active_time is not None
+                    and candidate_time is not None
+                    and candidate_time > active_time
+                )
+                older = (
+                    (active.version == disk_version and candidate.version == previous)
+                    or older_by_rank
+                    or older_by_time
+                )
+                # 并发清单可能来自旧镜像。有明确顺序或构建时间时才覆盖刚发布的版本。
+                if older or (peer_committed and not (newer_by_rank or newer_by_time)):
+                    candidate = None
+
+            if candidate is None and peer_committed:
+                if not cancelled.is_set():
+                    with self._cache_lock:
+                        self._activate(active, previous, disk)
+                return
+
+            target = self._version_path(candidate.version) if candidate else None
+            if candidate is not None and target is not None:
+                if (
+                    active is not None
+                    and candidate.version != active.version
+                    and target == active.path
+                ):
+                    raise DnaError("不同版本解析到了同一个数据包缓存文件")
+                stamp = self._stamp(target)
+                if part is None and stamp != candidate.stamp:
+                    candidate = self._candidate(target, candidate.version)
+                elif part is not None and stamp and stamp[2]:
+                    # 优先复用另一个进程安装的好包，坏包用已验证的下载替换。
+                    try:
+                        cached = self._candidate(target, candidate.version)
+                    except DnaError:
+                        pass
+                    else:
+                        candidate = cached
+                        part = None
+            if candidate is not None:
+                if active and active.version != candidate.version:
+                    previous = active.version
+                    if not active.verified:
+                        try:
+                            self._candidate(active.path, active.version)
+                        except DnaError:
+                            previous = self._state_version(disk, "previousVersion")
+                elif not active:
+                    previous = ""
+                active = candidate
+                package_file = self._package_name(
+                    latest.get("packageFile", f"{candidate.version}.zip")
+                )
+                built_at = _as_text(
+                    candidate.manifest.get("builtAt") or latest.get("builtAt")
+                )
+            if active is None or previous == active.version:
+                previous = ""
+            state = {
+                "version": active.version if active else "",
+                "previousVersion": previous,
+                "builtAt": built_at if active else "",
+                "packageFile": _as_text(package_file) if active else "",
+                "checkedAt": time.time(),
+                "lastError": error,
+            }
+
+            if cancelled.is_set():
+                return
+            created_target = False
+            if candidate is not None and part is not None and target is not None:
+                created_target = not target.exists()
+                os.replace(self._safe_path(part), self._safe_path(target))
+                candidate.path = target
+            committed = False
             try:
-                self._zip.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._zip = None
-        self._modules.clear()
-        self._datasets.clear()
-        self._dataset_index = None
-        self._counts.clear()
-        self._manifest_cache = None
+                committed = self._save_state(state, cancelled)
+            finally:
+                if not committed and created_target:
+                    with suppress(OSError, DnaError):
+                        self._safe_path(target).unlink()
+            if not committed:
+                return
 
-        self.version = str(manifest.get("version") or version)
-        self.built_at = str(manifest.get("builtAt") or latest.get("builtAt") or "")
-        self.package_file = package_file
-        self.last_error = ""
-        self._save_state()
+            with self._cache_lock:
+                self._activate(active, previous, state)
+            if candidate is not None:
+                self._clean_history(state)
 
-    async def _download(self, url: str, target: Path) -> int:
-        """
-        下载数据包：先试整包流式下载，空体或传输中断时退回分片下载。
+    def _clean_history(self, state: dict) -> None:
+        retained = {state["version"].casefold(), state["previousVersion"].casefold()}
+        with suppress(OSError):
+            for path in self.cache_dir.glob("*.zip"):
+                if path.stem.casefold() not in retained:
+                    with suppress(OSError, DnaError):
+                        self._safe_path(path).unlink()
+        self._clean_temporary_files()
 
-        （实测该 CDN 对整包 GET 会返回 200 但空体，Range 请求正常，因此必须保留两条路径）
+    def _clean_temporary_files(self) -> None:
+        cutoff = (time.time() - max(self.timeout * 2, 3600)) * 1_000_000_000
+        with suppress(OSError):
+            for pattern in ("*.part", "state.*.tmp"):
+                for path in self.cache_dir.glob(pattern):
+                    with suppress(OSError, DnaError):
+                        stamp = self._stamp(path)
+                        if stamp is not None and stamp[3] < cutoff:
+                            self._safe_path(path).unlink(missing_ok=True)
 
-        @param url: 包地址
-        @param target: 目标文件
-        @return: 写入字节数
-        """
-        part = target.with_suffix(".part")
-        written = await self._stream_to_file(url, part)
-
-        if written == 0:
-            written = await self._download_ranged(url, part)
-
-        if written == 0:
-            part.unlink(missing_ok=True)
-            raise DnaError("数据包下载失败：服务器未返回内容")
-
-        part.replace(target)
-
+    async def _download(self, url: str, dest: Path) -> int:
+        """整包流式下载，传输中断或空体时重新使用 Range 下载。"""
+        initial_error = None
+        try:
+            written = await self._stream_to_file(url, dest)
+        except httpx.HTTPError as exc:
+            initial_error = exc
+            written = 0
+        if not written:
+            written = await self._download_ranged(url, dest)
+        if not written:
+            detail = (
+                error_detail(initial_error) if initial_error else "服务器未返回内容"
+            )
+            raise DnaError(f"数据包下载失败：{detail}") from initial_error
         return written
 
     async def _stream_to_file(self, url: str, dest: Path) -> int:
-        """整包流式下载，返回写入字节数；网络异常时返回 0 由调用方兜底。"""
         client = await self._client()
         written = 0
-
-        try:
-            async with client.stream("GET", url) as response:
-                if response.status_code != 200:
-                    raise DnaError(f"数据包下载返回 HTTP {response.status_code}")
-
-                with dest.open("wb") as handle:
-                    async for chunk in response.aiter_bytes(1 << 20):
-                        handle.write(chunk)
-                        written += len(chunk)
-        except httpx.HTTPError:
-            return 0  # CDN 中途断开时也要走 Range 兜底，覆盖已写入的残包
-
+        async with client.stream("GET", url, headers=_IDENTITY) as response:
+            if response.status_code != 200:
+                raise DnaError(f"数据包下载返回 HTTP {response.status_code}")
+            with ExitStack() as stack:
+                handle = None
+                async for chunk in bounded_chunks(
+                    response, self.max_bytes, "数据包体积"
+                ):
+                    if handle is None:
+                        handle = stack.enter_context(self._safe_path(dest).open("wb"))
+                    handle.write(chunk)
+                    written += len(chunk)
         return written
 
     async def _download_ranged(self, url: str, dest: Path) -> int:
-        """分片下载（Range），用于 CDN 整包请求空体或传输中断的情况。"""
         client = await self._client()
         chunk_size = 256 << 10
-
-        probe = await client.get(url, headers={"Range": "bytes=0-0"})
-        content_range = probe.headers.get("content-range") or ""
-        match = re.search(r"/(\d+)\s*$", content_range)
-        if probe.status_code != 206 or not match:
-            return 0
-
-        total = int(match.group(1))
-        if total <= 0 or total > self.max_bytes:
-            return 0
+        async with client.stream(
+            "GET", url, headers={**_IDENTITY, "Range": "bytes=0-0"}
+        ) as probe:
+            if probe.status_code != 206:
+                return 0
+            match = re.fullmatch(
+                r"bytes 0-0/([0-9]{1,20})", probe.headers.get("content-range", "")
+            )
+            if not match:
+                return 0
+            total = int(match[1])
+            if total > self.max_bytes:
+                raise DnaError(f"数据包体积 {total} 字节超过上限")
+            if (
+                not total
+                or len(await read_bounded(probe, 64 << 10, "数据包分片探测")) != 1
+            ):
+                raise DnaError("数据包分片探测响应不完整")
 
         written = 0
-        with dest.open("wb") as handle:
+        with self._safe_path(dest).open("wb") as handle:
             while written < total:
                 end = min(written + chunk_size - 1, total - 1)
+                expected_range = f"bytes {written}-{end}/{total}"
                 for attempt in range(3):
                     try:
-                        response = await client.get(
-                            url, headers={"Range": f"bytes={written}-{end}"}
-                        )
-                        response.raise_for_status()
+                        async with client.stream(
+                            "GET",
+                            url,
+                            headers={**_IDENTITY, "Range": f"bytes={written}-{end}"},
+                        ) as response:
+                            response.raise_for_status()
+                            if (
+                                response.status_code != 206
+                                or response.headers.get("content-range")
+                                != expected_range
+                            ):
+                                raise DnaError("数据包分片范围不匹配，请稍后重试")
+                            body = await read_bounded(
+                                response, end - written + 1, "数据包分片"
+                            )
                         break
                     except httpx.HTTPError as exc:
                         if attempt == 2:
@@ -403,399 +872,441 @@ class DnaPack:
                                 f"数据包分片下载失败：{error_detail(exc)}"
                             ) from exc
                         await asyncio.sleep(0.5 * (attempt + 1))
-                expected_range = f"bytes {written}-{end}/{total}"
-                if (
-                    response.status_code != 206
-                    or response.headers.get("content-range") != expected_range
-                    or len(response.content) != end - written + 1
-                ):
-                    raise DnaError("数据包分片不完整或范围不匹配，请稍后重试")
-                handle.write(response.content)
-                written += len(response.content)
-
+                if len(body) != end - written + 1:
+                    raise DnaError("数据包分片不完整，请稍后重试")
+                handle.write(body)
+                written += len(body)
         return written
 
-    def _read_manifest(self, path: Path) -> dict | None:
-        """读数据包里的 manifest.json，顺带验证包完整性。"""
+    # -------------------------------------------------------------- ZIP 校验
+
+    @property
+    def _zip_total_limit(self) -> int:
+        return max(self.max_bytes * 8, 512 << 20)
+
+    def _member_limit(self, name: str) -> int:
+        return (
+            MANIFEST_LIMIT
+            if name == MANIFEST_FILE
+            else min(max(self.max_bytes * 2, 64 << 20), 128 << 20)
+        )
+
+    @contextmanager
+    def _open_archive(self, path: Path) -> Iterator[zipfile.ZipFile]:
+        with _ZipFileReader(self._safe_path(path).open("rb", buffering=0)) as raw:
+            with zipfile.ZipFile(raw) as archive:
+                raw.checking_directory = False
+                yield archive
+
+    def _member_infos(self, archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+        infos = archive.infolist()
+        if len(infos) > ZIP_MEMBER_LIMIT:
+            raise DnaError("数据包 ZIP 成员数超过上限")
+        members = {}
+        total = 0
+        for info in infos:
+            if info.filename in members:
+                raise DnaError("数据包 ZIP 包含同名成员")
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise DnaError("数据包 ZIP 使用不支持的压缩方式")
+            if info.file_size > self._member_limit(info.filename):
+                raise DnaError(f"数据包 ZIP 成员 {info.filename} 超过大小上限")
+            total += info.file_size
+            if total > self._zip_total_limit:
+                raise DnaError("数据包 ZIP 累计解压大小超过上限")
+            members[info.filename] = info
+        return members
+
+    @staticmethod
+    def _read_member(
+        archive: zipfile.ZipFile,
+        info: zipfile.ZipInfo,
+        limit: int,
+        *,
+        retain: bool = True,
+    ) -> tuple[bytearray, int]:
+        data = bytearray()
+        size = 0
+        with archive.open(info) as reader:
+            while chunk := reader.read(min(256 << 10, limit - size + 1)):
+                size += len(chunk)
+                if size > limit:
+                    raise DnaError(f"数据包 ZIP 成员 {info.filename} 超过解压上限")
+                if retain:
+                    data.extend(chunk)
+        return data, size
+
+    @staticmethod
+    def _module_file(key: str) -> str:
+        return f"modules/{key}.msgpack"
+
+    def _inspect(self, path: Path, version: str) -> _PackData:
+        path = self._safe_path(path)
         try:
-            with zipfile.ZipFile(path) as archive:
-                return json.loads(archive.read(MANIFEST_FILE).decode("utf-8"))
-        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
-            return None
+            stamp = self._stamp(path)
+            if not stamp:
+                raise DnaError("数据包缓存文件不存在")
+            if stamp[2] > self.max_bytes:
+                raise DnaError("数据包体积超过上限")
+            with self._open_archive(path) as archive:
+                members = self._member_infos(archive)
+                info = members.get(MANIFEST_FILE)
+                if info is None:
+                    raise DnaError("数据包缺少 manifest.json")
+                raw, _ = self._read_member(archive, info, MANIFEST_LIMIT)
+                manifest = json.loads(raw)
+                if not isinstance(manifest, dict):
+                    raise DnaError("数据包 manifest 必须是对象")
+                declared_version = manifest.get("version")
+                if (
+                    declared_version not in (None, "")
+                    and _version_id(declared_version) != version
+                ):
+                    raise DnaError("数据包 manifest 版本与版本清单不一致")
+                modules = manifest.get("modules")
+                if not isinstance(modules, dict) or not modules:
+                    raise DnaError("数据包 manifest 缺少有效模块表")
+                for key, module in modules.items():
+                    if (
+                        not isinstance(module, dict)
+                        or not isinstance(module.get("exports", []), list)
+                        or any(
+                            not isinstance(export, str) or not export
+                            for export in module.get("exports", [])
+                        )
+                        or not re.fullmatch(r"[A-Za-z0-9._-]+", key)
+                        or ".." in key
+                    ):
+                        raise DnaError("数据包 manifest 模块声明不合法")
+                    member = members.get(self._module_file(key))
+                    if member is None or member.is_dir():
+                        raise DnaError(f"数据包缺少声明的模块 {key}")
+        except DnaError:
+            raise
+        except (*_ZIP_ERRORS, RecursionError) as exc:
+            raise DnaError(f"无法读取数据包 manifest：{error_detail(exc)}") from exc
+        return _PackData(version, path, manifest, stamp)
 
-    def _open_zip(self) -> zipfile.ZipFile:
-        """打开当前版本的数据包（复用句柄）。"""
-        if self._zip is None:
-            self._zip = zipfile.ZipFile(self.zip_path)
+    @staticmethod
+    def _decode(module_key: str, raw: bytearray) -> dict:
+        try:
+            value = msgpack.unpackb(raw, raw=False, strict_map_key=False)
+        except (
+            msgpack.UnpackException,
+            ValueError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+            MemoryError,
+        ) as exc:
+            raise DnaError(
+                f"数据包模块 {module_key} 解码失败：{error_detail(exc)}"
+            ) from exc
+        return value if isinstance(value, dict) else {"default": value}
 
-        return self._zip
+    def _candidate(self, path: Path, version: str) -> _PackData:
+        data = self._inspect(path, version)
+        self._index(data, verify=True)
+        if self._stamp(path) != data.stamp:
+            raise DnaError("数据包在校验期间发生变化")
+        data.verified = True
+        return data
 
     # -------------------------------------------------------------- 数据读取
 
-    def _manifest(self) -> dict:
-        """当前数据包的 manifest（缓存）。"""
-        if self._manifest_cache is None:
-            if not self.is_ready():
-                raise DnaError("数据包尚未就绪")
-
-            self._manifest_cache = self._read_manifest(self.zip_path) or {}
-
-        return self._manifest_cache
-
-    def _module_keys(self) -> dict[str, dict]:
-        """manifest 里的模块表：模块键（abyss.data）→ 模块信息。"""
-        modules = self._manifest().get("modules")
-
-        return modules if isinstance(modules, dict) else {}
-
-    def _module_value(self, module_key: str) -> dict:
-        """解码并缓存一个模块（translations 不缓存）。"""
-        cached = self._modules.get(module_key)
-        if cached is not None:
-            self._modules.move_to_end(module_key)
-
-            return cached
-
-        try:
-            raw = self._open_zip().read(f"modules/{module_key}.msgpack")
-        except (KeyError, OSError, zipfile.BadZipFile) as exc:
-            raise DnaError(f"数据包里没有模块 {module_key}") from exc
-
-        try:
-            import msgpack
-        except ImportError as exc:  # pragma: no cover - 依赖缺失时给出明确提示
-            raise DnaError(
-                "本地数据包需要 msgpack 依赖，请重装插件以安装 requirements.txt"
-            ) from exc
-
-        value = msgpack.unpackb(raw, raw=False, strict_map_key=False)
-        if not isinstance(value, dict):
-            value = {"default": value}
-
-        base_id = self._module_id_of(module_key)
-        if base_id not in HEAVY_MODULES:
-            self._modules[module_key] = value
-            while len(self._modules) > MODULE_CACHE_SIZE:
-                self._modules.popitem(last=False)
-
-        return value
-
-    def _index(self) -> dict[str, tuple[str, str]]:
-        """
-        数据集 id → (模块键, 导出名, 形态, 条数) 的索引。
-
-        命名口径与服务端注册表（server/src/db/mod/gameDataRegistry.ts）一致：
-        只有「可查询」的导出（值为数组或对象）才算数据集——标量常量与被打包时丢弃的函数
-        都不算；`default` 为主导出，占用模块 id；没有 `default` 但**只有一个**可查询导出时，
-        该导出占用模块 id；其余具名导出一律是 `模块 id:导出名`。
-        """
-        if self._dataset_index is not None:
-            return self._dataset_index
-
-        index: dict[str, tuple[str, str, str, int]] = {}
-        for module_key in self._module_keys():
-            base_id = self._module_id_of(module_key)
-            exports, primary, values = self._queryable_exports(module_key)
-            if not values:
-                continue
-
-            if primary:
-                index[base_id] = (
-                    module_key,
-                    primary,
-                    self._kind_of(values[primary]),
-                    self._count_of(values[primary]),
-                )
-
-            for export in exports:
-                if export == primary:
-                    continue
-                index[f"{base_id}:{export}"] = (
-                    module_key,
-                    export,
-                    self._kind_of(values[export]),
-                    self._count_of(values[export]),
-                )
-
-        self._dataset_index = index
-
-        return index
-
-    def _queryable_exports(self, module_key: str) -> tuple[list[str], str | None, dict]:
-        """
-        取模块里可查询的导出（值为数组 / 对象）、主导出名与已解码的导出值。
-
-        @param module_key: 模块键（abyss.data）
-        @return: (可查询导出名列表, 主导出名或 None, {导出名: 值})
-        """
-        info = self._module_keys().get(module_key) or {}
-        exports = [str(name) for name in (info.get("exports") or [])]
-        if not exports:
-            return [], None, {}
-
-        try:
-            raw = self._module_value(module_key)
-        except DnaError:
-            return [], None, {}
-
-        values = {
-            name: raw.get(name)
-            for name in exports
-            if isinstance(raw.get(name), (list, dict))
-        }
-        kept = [name for name in exports if name in values]
-        if not kept:
-            return [], None, {}
-
-        if "default" in kept:
-            primary: str | None = "default"
-        elif len(kept) == 1:
-            primary = kept[0]
-        else:
-            primary = None
-
-        return kept, primary, values
+    @staticmethod
+    def _module_id_of(module_key: str) -> str:
+        return module_key.removesuffix(".data")
 
     @staticmethod
-    def _count_of(value: Any) -> int:
-        """记录数：数组取长度，对象取键数。"""
-        if isinstance(value, list):
-            return len(value)
-
-        if isinstance(value, dict):
-            return len(value)
-
-        return 0
-
-    @staticmethod
-    def _kind_of(value: Any) -> str:
-        """
-        导出形态：数组 / 对象。
-
-        服务端还会区分 JS `Map`（kind=map），但 msgpack 里 Map 与普通对象都编码成 map，
-        解码后无法区分，这里统一按 `object` 报告——只影响列表展示，不影响检索。
-        """
-        if isinstance(value, list):
-            return "array"
-
-        return "object"
-
-    def _base_module_id(self, module_id: str) -> str:
-        """去掉语言后缀（charext.en → charext）。"""
+    def _base_module_id(module_id: str) -> str:
         head, _, tail = module_id.rpartition(".")
-
         return head if head and tail in _LOCALE_SUFFIXES else module_id
 
     @staticmethod
-    def _module_id_of(module_key: str) -> str:
-        """模块键（char.data / quest.data）→ 模块 id（char / quest）。"""
-        return module_key.removesuffix(".data")
-
-    def _module_locale(self, module_id: str) -> str:
-        """取模块语言码（无后缀视为 zh）。"""
-        _head, _, tail = module_id.rpartition(".")
-
+    def _module_locale(module_id: str) -> str:
+        tail = module_id.rpartition(".")[-1]
         return tail if tail in _LOCALE_SUFFIXES else "zh"
 
-    def _dataset_ids(self, module_id: str) -> list[str]:
-        """某模块（含语言变体）下的全部数据集 id。"""
-        base = self._base_module_id(module_id)
+    def _heavy(self, module_key: str) -> bool:
+        return self._base_module_id(self._module_id_of(module_key)) in HEAVY_MODULES
 
+    @staticmethod
+    def _remember(cache: OrderedDict, key: str, value: Any, size: int) -> None:
+        cache[key] = value
+        if len(cache) > size:
+            cache.popitem(last=False)
+
+    def _module_value(self, data: _PackData, module_key: str) -> dict:
+        """按需读取模块，每次打开独立的短生命周期 ZIP 句柄。"""
+        if module_key in data.modules:
+            data.modules.move_to_end(module_key)
+            return data.modules[module_key]
+        name = self._module_file(module_key)
+        try:
+            with self._open_archive(data.path) as archive:
+                info = archive.getinfo(name)
+                raw, _ = self._read_member(archive, info, self._member_limit(name))
+        except DnaError:
+            raise
+        except (*_ZIP_ERRORS, KeyError) as exc:
+            raise DnaError(
+                f"无法读取数据包模块 {module_key}：{error_detail(exc)}"
+            ) from exc
+        value = self._decode(module_key, raw)
+        if not self._heavy(module_key):
+            self._remember(data.modules, module_key, value, MODULE_CACHE_SIZE)
+        return value
+
+    def _index(self, data: _PackData, *, verify: bool = False) -> dict[str, IndexEntry]:
+        if data.index is not None and not verify:
+            return data.index
+
+        index: dict[str, IndexEntry] = {}
+        duplicates: set[str] = set()
+        queryable = False
+        try:
+            with self._open_archive(data.path) as archive:
+                members = self._member_infos(archive)
+                unread = members.copy()
+                remaining = self._zip_total_limit
+                for key, info in data.manifest["modules"].items():
+                    names = list(dict.fromkeys(info.get("exports", [])))
+                    heavy = self._heavy(key)
+                    if heavy:
+                        values = {name: None for name in names}
+                    else:
+                        name = self._module_file(key)
+                        raw, size = self._read_member(
+                            archive,
+                            unread.pop(name),
+                            min(remaining, self._member_limit(name)),
+                        )
+                        remaining -= size
+                        module = self._decode(key, raw)
+                        self._remember(data.modules, key, module, MODULE_CACHE_SIZE)
+                        values = {
+                            name: module[name]
+                            for name in names
+                            if isinstance(module.get(name), (list, dict))
+                        }
+                    primary = (
+                        "default"
+                        if "default" in values
+                        else (next(iter(values)) if len(values) == 1 else None)
+                    )
+                    module_id = self._module_id_of(key)
+                    # 与以模块名解析时优先采用主导出的行为一致。
+                    exports = ([primary] if primary else []) + [
+                        name for name in values if name != primary
+                    ]
+                    for export in exports:
+                        value = values[export]
+                        dataset_id = (
+                            module_id if export == primary else f"{module_id}:{export}"
+                        )
+                        kind = "array" if isinstance(value, list) else "object"
+                        index[dataset_id] = (
+                            key,
+                            export,
+                            kind,
+                            None if heavy else len(value),
+                        )
+                        if (
+                            not heavy
+                            and export != primary
+                            and primary
+                            and self._is_duplicate_export(value, values[primary])
+                        ):
+                            duplicates.add(dataset_id)
+                        if verify and not queryable and not heavy and value:
+                            queryable = bool(normalize(value))
+                if verify:
+                    for name, info in unread.items():
+                        _, size = self._read_member(
+                            archive,
+                            info,
+                            min(remaining, self._member_limit(name)),
+                            retain=False,
+                        )
+                        remaining -= size
+        except DnaError:
+            raise
+        except (*_ZIP_ERRORS, KeyError, TypeError, RecursionError) as exc:
+            raise DnaError(f"无法构建数据包查询索引：{error_detail(exc)}") from exc
+        if verify and not queryable:
+            raise DnaError("数据包没有可实际查询的记录")
+        data.index = index
+        data.duplicates = duplicates
+        return index
+
+    @staticmethod
+    def _is_duplicate_export(left: Any, right: Any) -> bool:
+        if type(left) is not type(right) or len(left) != len(right):
+            return False
+        if isinstance(left, list) and left and left[0] != right[0]:
+            return False
+        return left == right
+
+    def _active_data(self, *, indexed: bool = False) -> _PackData:
+        """读取或恢复活动数据，调用方持有查询缓存锁。"""
+        with suppress(OSError):
+            if self._stamp(self.cache_dir / STATE_FILE) != self._state_stamp:
+                self._load_state()
+        data = self._available_data(self.version)
+        if data is None:
+            self._load_state()
+            data = self._data
+        if data is None:
+            raise DnaError("数据包尚未就绪")
+        self._data = data
+        if indexed:
+            try:
+                self._index(data)
+            except DnaError:
+                # 已安装包也可能在重启后发现模块损坏。
+                self._bad_archive = (data.version, data.stamp)
+                previous = self._available_data(self.previous_version)
+                if previous is None:
+                    raise
+                self._index(previous)
+                self._activate(
+                    previous,
+                    "",
+                    {"checkedAt": self.checked_at, "lastError": self.last_error},
+                )
+                data = previous
+        return data
+
+    def _dataset(self, dataset_id: str) -> LocalDataset:
+        with self._cache_lock:
+            data = self._active_data(indexed=True)
+            if dataset_id in data.datasets:
+                data.datasets.move_to_end(dataset_id)
+                return data.datasets[dataset_id]
+            entry = self._index(data).get(dataset_id)
+            if entry is None:
+                raise DnaError(f"本地数据包里没有数据集 {dataset_id}")
+            module_key, export, kind, _ = entry
+            value = self._module_value(data, module_key).get(export)
+            if not isinstance(value, (dict, list)):
+                raise DnaError(f"数据包模块 {module_key} 缺少可查询导出 {export}")
+            dataset = LocalDataset(
+                dataset_id,
+                self._module_id_of(module_key),
+                normalize(value),
+                export,
+                kind,
+            )
+            if not self._heavy(module_key):
+                self._remember(data.datasets, dataset_id, dataset, DATASET_CACHE_SIZE)
+            return dataset
+
+    def _modules_sync(self, data: _PackData) -> list[dict]:
+        variants: dict[str, list[str]] = {}
+        modules = []
+        for key in data.manifest["modules"]:
+            module_id = self._module_id_of(key)
+            base = self._base_module_id(module_id)
+            modules.append((key, module_id, base))
+            variants.setdefault(base, []).append(module_id)
         return [
-            dataset_id
-            for dataset_id, (
-                module_key,
-                _export,
-                _kind,
-                _count,
-            ) in self._index().items()
-            if self._base_module_id(self._module_id_of(module_key)) == base
+            {
+                "id": module_id,
+                "label": module_label(module_id),
+                "file": self._module_file(key),
+                "baseId": base,
+                "locale": self._module_locale(module_id),
+                "variants": sorted(variants[base]),
+            }
+            for key, module_id, base in modules
         ]
 
-    def datasets_sync(self) -> list[dict]:
-        """
-        全量数据集列表（结构对齐在线查询的 gameDataSets）。
-
-        数据包里同名数据的具名导出（如 charext 的 charExtData 与 default 内容一致）会被折叠，
-        否则列表里会出现一堆重复数据集；判重是轻量的「长度 + 首条记录键」比较。
-        """
-        rows: list[dict] = []
-        for dataset_id, (module_key, export, kind, count) in self._index().items():
-            module_id = self._module_id_of(module_key)
-            base_module = self._base_module_id(module_id)
-
-            if dataset_id != module_id and self._is_duplicate_export(
-                module_key, export
-            ):
-                continue
-
-            label = module_label(module_id) + (
-                "" if dataset_id == module_id else f" · {export}"
+    def _dataset_rows(self, data: _PackData) -> list[dict]:
+        index = self._index(data)
+        groups: dict[str, list[str]] = {}
+        for dataset_id, (key, _, _, _) in index.items():
+            groups.setdefault(self._base_module_id(self._module_id_of(key)), []).append(
+                dataset_id
             )
-
+        rows = []
+        for dataset_id, (key, export, kind, count) in index.items():
+            if dataset_id in data.duplicates:
+                continue
+            module_id = self._module_id_of(key)
+            base = self._base_module_id(module_id)
+            label = module_label(module_id)
+            if dataset_id != module_id:
+                label += f" · {export}"
             rows.append(
                 {
                     "id": dataset_id,
                     "module": module_id,
                     "exportName": export,
                     "label": label,
-                    "baseId": base_module,
+                    "baseId": base,
                     "locale": self._module_locale(module_id),
-                    "variants": self._dataset_ids(module_id),
+                    "variants": list(groups[base]),
                     "kind": kind,
                     "count": count,
                 }
             )
-
         return rows
 
-    def _is_duplicate_export(self, module_key: str, export: str) -> bool:
-        """
-        判断具名导出是否与模块主导出内容重复（服务端同样会跳过这类导出）。
+    def datasets_sync(self) -> list[dict]:
+        """供同步调用方枚举数据集；翻译表仅使用 manifest 中的导出声明。"""
+        with self._cache_lock:
+            return self._dataset_rows(self._active_data(indexed=True))
 
-        @param module_key: 模块键
-        @param export: 具名导出名
-        @return: 是否可折叠
-        """
-        _exports, primary_export, _values = self._queryable_exports(module_key)
-        if not primary_export or export == primary_export:
-            return False
+    def _list_modules(self) -> list[dict]:
+        with self._cache_lock:
+            return self._modules_sync(self._active_data())
 
-        try:
-            values = self._module_value(module_key)
-        except DnaError:
-            return False
-
-        left = values.get(export)
-        right = values.get(primary_export)
-        if left is None or right is None or type(left) is not type(right):
-            return False
-
-        if isinstance(left, list):
-            if len(left) != len(right):
-                return False
-            if not left:
-                return True
-
-            first_left, first_right = left[0], right[0]
-            if isinstance(first_left, dict) and isinstance(first_right, dict):
-                return first_left.get("id") == first_right.get("id") and first_left.get(
-                    "名称"
-                ) == first_right.get("名称")
-
-            return first_left == first_right
-
-        if isinstance(left, dict):
-            return len(left) == len(right) and set(left) == set(right)
-
-        return left == right
-
-    def _dataset(self, dataset_id: str) -> LocalDataset:
-        """取（并缓存）某个数据集。"""
-        cached = self._datasets.get(dataset_id)
-        if cached is not None:
-            self._datasets.move_to_end(dataset_id)
-
-            return cached
-
-        entry = self._index().get(dataset_id)
-        if entry is None:
-            raise DnaError(f"本地数据包里没有数据集 {dataset_id}")
-
-        module_key, export, kind, _count = entry
-        value = self._module_value(module_key).get(export)
-        if value is None:
-            raise DnaError(f"数据包模块 {module_key} 缺少导出 {export}")
-
-        module_id = self._module_id_of(module_key)
-        dataset = LocalDataset(
-            dataset_id, module_id, normalize(value), export_name=export, kind=kind
-        )
-        self._datasets[dataset_id] = dataset
-        self._counts[dataset_id] = dataset.count
-        while len(self._datasets) > DATASET_CACHE_SIZE:
-            self._datasets.popitem(last=False)
-
-        return dataset
-
-    # ------------------------------------------------------- 与在线查询一致的方法签名
-
-    async def modules(self, refresh: bool = False) -> list[dict]:  # noqa: ARG002 - 保持与 DnaClient 同签名
-        """模块列表（名字取本地快照表，缺失回退模块 id）。"""
-        rows: list[dict] = []
-        for module_key in self._module_keys():
-            module_id = self._module_id_of(module_key)
-            base = self._base_module_id(module_id)
-            rows.append(
-                {
-                    "id": module_id,
-                    "label": module_label(module_id),
-                    "file": f"modules/{module_key}.msgpack",
-                    "baseId": base,
-                    "locale": self._module_locale(module_id),
-                    "variants": sorted(
-                        self._module_id_of(key)
-                        for key in self._module_keys()
-                        if self._base_module_id(self._module_id_of(key)) == base
-                    ),
-                }
-            )
-
-        return rows
+    async def modules(self, refresh: bool = False) -> list[dict]:
+        return await asyncio.to_thread(self._list_modules)
 
     async def datasets(self, module: str | None = None) -> list[dict]:
-        """数据集列表（可按模块过滤）。"""
-        rows = self.datasets_sync()
+        rows = await asyncio.to_thread(self.datasets_sync)
         if not module:
             return rows
-
         base = self._base_module_id(module)
-
         return [row for row in rows if row["baseId"] == base]
 
-    async def resolve_dataset(self, name: str) -> tuple[str, str]:
-        """把名字解析成 (数据集 id, 模块 id)，规则与在线查询后端一致。"""
+    def _resolve_dataset(self, name: str) -> tuple[str, str]:
         raw = (name or "").strip()
         if not raw:
             raise DnaError("必须提供数据集名（dataset）")
+        with self._cache_lock:
+            data = self._active_data(indexed=True)
+            index = self._index(data)
+            modules = self._modules_sync(data)
+            module_id = next(
+                (row["id"] for row in modules if raw in (row["id"], row["label"])), None
+            )
+            if module_id:
+                for dataset_id, (module_key, _, _, _) in index.items():
+                    if self._module_id_of(module_key) == module_id:
+                        return dataset_id, module_id
+            if raw in index:
+                return raw, self._module_id_of(index[raw][0])
+            rows = self._dataset_rows(data)
 
-        index = self._index()
-        modules = await self.modules()
-
-        module_ids = {row["id"] for row in modules}
-        label_to_id = {row["label"]: row["id"] for row in modules}
-
-        module_id = raw if raw in module_ids else label_to_id.get(raw)
-        if module_id:
-            for dataset_id, (module_key, _export, _kind, _count) in index.items():
-                if self._module_id_of(module_key) == module_id:
-                    return dataset_id, module_id
-
-        if raw in index:
-            module_key = index[raw][0]
-
-            return raw, module_key[: -len(".data")] if module_key.endswith(
-                ".data"
-            ) else module_key
-
-        lowered = raw.lower()
         candidates = [
             row
-            for row in self.datasets_sync()
-            if lowered in f"{row['id']} {row['label']} {row['baseId']}".lower()
+            for row in rows
+            if raw.lower() in f"{row['id']} {row['label']} {row['baseId']}".lower()
         ]
-        candidates.sort(
-            key=lambda row: (row["id"] != row["baseId"], row["locale"] != "zh")
-        )
         if candidates:
-            best = candidates[0]
-
+            best = min(
+                candidates,
+                key=lambda row: (row["id"] != row["baseId"], row["locale"] != "zh"),
+            )
             return best["id"], best["module"]
-
-        hint = "、".join(
-            f"{row['id']}（{row['label']}）" for row in self.datasets_sync()[:12]
-        )
+        hint = "、".join(f"{row['id']}（{row['label']}）" for row in rows[:12])
         raise DnaError(f"找不到数据集「{raw}」。可用模块例如：{hint}")
+
+    async def resolve_dataset(self, name: str) -> tuple[str, str]:
+        return await asyncio.to_thread(self._resolve_dataset, name)
 
     async def search(
         self,
@@ -807,56 +1318,42 @@ class DnaPack:
         offset: int = 0,
         sort: list[dict] | None = None,
     ) -> dict:
-        """本地检索（返回结构对齐在线查询）。"""
-        local = self._dataset(dataset)
-
         return await asyncio.to_thread(
-            local.search,
-            query,
-            filters,
-            fields,
-            max(1, min(int(limit or 5), 50)),
-            max(0, int(offset or 0)),
-            sort,
+            lambda: self._dataset(dataset).search(
+                query,
+                filters,
+                fields,
+                max(1, min(int(limit or 5), 50)),
+                max(0, int(offset or 0)),
+                sort,
+            )
         )
 
     async def record(
         self, dataset: str, key: str, fields: list[str] | None = None
     ) -> dict | None:
-        """按 key 取单条记录。"""
-        local = self._dataset(dataset)
-        if fields:
-            page = local.search(
-                filters=[{"field": "id", "op": "EQ", "value": key}],
-                fields=fields,
-                limit=1,
-            )
-            items = page.get("items") or []
-
-            return items[0] if items else None
-
-        return local.record(key)
+        return await asyncio.to_thread(
+            lambda: self._dataset(dataset).record(key, fields)
+        )
 
     async def field_names(self, dataset: str, limit: int = 60) -> list[str]:
-        """取数据集的顶层字段名。"""
-        return self._dataset(dataset).field_names(limit)
+        return await asyncio.to_thread(
+            lambda: self._dataset(dataset).field_names(limit)
+        )
 
     async def field_values(
         self, dataset: str, field: str, limit: int = 50
     ) -> list[dict]:
-        """取某字段的去重取值与出现次数。"""
         return await asyncio.to_thread(
-            self._dataset(dataset).field_values,
-            field,
-            max(1, min(int(limit or 50), 200)),
+            lambda: self._dataset(dataset).field_values(
+                field, max(1, min(int(limit or 50), 200))
+            )
         )
 
     async def npc_names(self, ids: list[int]) -> dict[int, str]:
-        """批量把 NPC id 解析成名字（失败时返回空表）。"""
         unique = [int(value) for value in dict.fromkeys(ids) if value is not None]
         if not unique:
             return {}
-
         try:
             page = await self.search(
                 "npc",
@@ -866,11 +1363,13 @@ class DnaPack:
             )
         except DnaError:
             return {}
-
         names: dict[int, str] = {}
-        for item in page.get("items") or []:
-            data = item.get("data") or {}
-            if isinstance(data.get("id"), int) and data.get("name"):
+        for item in page["items"]:
+            data = item.get("data")
+            if (
+                isinstance(data, dict)
+                and isinstance(data.get("id"), int)
+                and data.get("name")
+            ):
                 names[data["id"]] = str(data["name"])
-
         return names

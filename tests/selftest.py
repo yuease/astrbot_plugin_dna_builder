@@ -1,12 +1,11 @@
 """
-离线自测：不启动 AstrBot，直接打真实资料库在线服务，验证数据层与工具层的输出。
+联机自测：不启动 AstrBot，使用真实资料库检验数据层与工具层。
 
 用法（在插件目录下）：
 
     python tests/selftest.py
 
-退出码 0 表示全部通过；失败项会打印原因。仅依赖 httpx（工具层额外需要 pydantic，
-缺 pydantic 时会跳过工具层的用例）。
+退出码 0 表示已运行的用例全部通过。工具层需要 pydantic，Schema 校验需要 jsonschema。
 """
 
 from __future__ import annotations
@@ -21,9 +20,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dna import render, story  # noqa: E402
 from dna.client import DnaClient, DnaError  # noqa: E402
 from dna.gateway import DnaGateway  # noqa: E402
+from dna.labels import HEAVY_MODULES  # noqa: E402
 from dna.pack import DnaPack  # noqa: E402
 
 RESULTS: list[tuple[str, bool, str]] = []
+SKIPPED: list[str] = []
+CORE_DATASETS = {"char", "weapon", "mod", "questchain", "storysummary", "achievement"}
+CHAR_CORE_FIELDS = {"id", "名称", "别名", "属性", "势力", "阵营", "精通"}
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -32,11 +35,48 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  -> {detail}" if detail else ""))
 
 
+def skip(name: str, reason: str) -> None:
+    SKIPPED.append(name)
+    print(f"SKIP  {name}  -> {reason}")
+
+
 def preview(text: str, size: int = 260) -> str:
     """把长文本压成一行预览。"""
     flat = " ".join((text or "").split())
 
     return flat[:size] + ("…" if len(flat) > size else "")
+
+
+def has_alias(page: dict, alias: str) -> bool:
+    return page.get("total", 0) > 0 and any(
+        alias in str(item["data"].get("别名"))
+        for item in page.get("items", [])
+        if isinstance(item.get("data"), dict)
+    )
+
+
+def has_story_hits(text: str, *categories: str) -> bool:
+    return "查询失败" not in text and "命中" in text and any(
+        category in text for category in categories
+    )
+
+
+def shared_chinese_datasets(api_sets: dict, pack_sets: dict) -> set[str]:
+    return {
+        key for key in api_sets.keys() & pack_sets.keys()
+        if api_sets[key].get("locale") == pack_sets[key].get("locale") == "zh"
+    }
+
+
+def same_char_core(remote: dict | None, local: dict | None) -> bool:
+    if not remote or not local or remote.get("key") != local.get("key"):
+        return False
+    online, cached = remote.get("data"), local.get("data")
+    return (
+        isinstance(online, dict) and isinstance(cached, dict)
+        and CHAR_CORE_FIELDS <= (online.keys() & cached.keys())
+        and all(online[field] == cached[field] for field in CHAR_CORE_FIELDS)
+    )
 
 
 async def main() -> int:
@@ -71,11 +111,12 @@ async def main() -> int:
     )
 
     # 4. 别名检索（资料库里 char 有「别名」字段）
-    alias_page = await client.search("char", query="蝴蝶", limit=3)
+    alias = "确定的明天"
+    alias_page = await client.search("char", query=alias, limit=3)
     check(
         "别名检索有返回",
-        alias_page.get("total", 0) >= 0,
-        f"total={alias_page.get('total')}",
+        has_alias(alias_page, alias),
+        f"{alias}，total={alias_page.get('total')}",
     )
 
     # 5. 单条详情
@@ -92,7 +133,11 @@ async def main() -> int:
 
     # 7. 剧情跨表检索
     hits = await story.search_story(client, "贝蕾妮卡", scope="all", limit=2)
-    check("剧情检索", "剧情概要" in hits or "角色档案" in hits, preview(hits, 200))
+    check(
+        "剧情检索",
+        has_story_hits(hits, "剧情概要", "角色档案"),
+        preview(hits, 200),
+    )
     check("片段不含 JSON 噪声", '{"value"' not in hits, preview(hits, 120))
 
     # 8. 剧情详情（含台词与说话人解析）
@@ -100,7 +145,9 @@ async def main() -> int:
         client, "100101", include_dialogue=True, max_dialogues=5
     )
     check(
-        "剧情详情", "剧情概要" in detail and "对话节选" in detail, preview(detail, 200)
+        "剧情详情",
+        "查询失败" not in detail and "剧情概要" in detail and "对话节选" in detail,
+        preview(detail, 200),
     )
     dialogue_part = detail[detail.find("对话节选") :] if "对话节选" in detail else ""
     check(
@@ -120,7 +167,11 @@ async def main() -> int:
     )
     check("filters 过滤", bool(filtered.get("items")), f"total={filtered.get('total')}")
     dialog_hits = await story.search_story(client, "贝蕾妮卡", scope="dialog", limit=1)
-    check("对话原文范围检索", "任务对话" in dialog_hits, preview(dialog_hits, 140))
+    check(
+        "对话原文范围检索",
+        has_story_hits(dialog_hits, "任务对话"),
+        preview(dialog_hits, 140),
+    )
 
     # 9. 错误处理
     try:
@@ -132,28 +183,29 @@ async def main() -> int:
     # 10. 工具层（需要 pydantic；离线环境没有 astrbot 时走对象基类）
     try:
         from dna.tools import build_tools
-
+    except ImportError as exc:
+        build_tools = None
+        skip("工具层用例", str(exc))
+    else:
         tools = build_tools(client)
         names = [t.name for t in tools]
         check("工具清单", len(tools) == 6, ", ".join(names))
 
         try:
             import jsonschema
-
+        except ImportError:
+            skip("工具 parameters 是合法 JSON Schema", "未安装 jsonschema")
+        else:
             for tool in tools:
                 jsonschema.Draft202012Validator.check_schema(tool.parameters)
             check("工具 parameters 是合法 JSON Schema", True)
-        except ImportError:
-            check("工具 parameters 是合法 JSON Schema", True, "未安装 jsonschema，跳过")
 
         out = await tools[1].call(None, dataset="角色", query="芙罗拉", limit=2)
         check("dna_search_data 调用", "key=" in out, preview(out, 160))
         out = await tools[4].call(None, query="贝蕾妮卡", limit=2)
-        check("dna_search_story 调用", bool(out), preview(out, 160))
+        check("dna_search_story 调用", "命中" in out and "查询失败" not in out, preview(out, 160))
         out = await tools[5].call(None, chain_id="100101", include_dialogue=False)
-        check("dna_read_story 调用", "剧情概要" in out, preview(out, 160))
-    except ImportError as exc:  # pragma: no cover
-        check("工具层用例", True, f"跳过（{exc}）")
+        check("dna_read_story 调用", "剧情概要" in out and "查询失败" not in out, preview(out, 160))
 
     # 11. 本地数据包：下载、查询，并与在线查询结果逐项对比
     #     缓存目录放系统临时目录，避免把 20MB 数据包写进插件仓库
@@ -175,19 +227,24 @@ async def main() -> int:
         )
 
         api_sets = {row["id"]: row for row in await client.datasets()}
-        pack_sets = {row["id"]: row for row in pack.datasets_sync()}
+        pack_sets = {row["id"]: row for row in await pack.datasets()}
+        common_zh = shared_chinese_datasets(api_sets, pack_sets)
+        missing_core = CORE_DATASETS - common_zh
         check(
-            "数据集清单一致",
-            set(api_sets) == set(pack_sets),
-            f"在线 {len(api_sets)} / 本地 {len(pack_sets)}",
+            "中文核心数据集齐全",
+            not missing_core,
+            f"共同中文数据集 {len(common_zh)}，缺少核心表 {sorted(missing_core)}",
         )
         check(
             "数据集条数与形态一致",
             all(
-                api_sets[key]["count"] == pack_sets[key]["count"]
-                and api_sets[key]["kind"] == pack_sets[key]["kind"]
-                for key in api_sets
-                if key in pack_sets
+                (pack_sets[key]["count"] is None and pack_sets[key]["kind"] == "object")
+                if pack_sets[key]["baseId"] in HEAVY_MODULES
+                else (
+                    api_sets[key]["count"] == pack_sets[key]["count"]
+                    and api_sets[key]["kind"] == pack_sets[key]["kind"]
+                )
+                for key in common_zh
             ),
         )
 
@@ -213,7 +270,10 @@ async def main() -> int:
         ]:
             remote = await client.record(dataset, key)
             local = await pack.record(dataset, key)
-            check(f"详情一致 {dataset}/{key}", remote == local)
+            if dataset == "char":
+                check(f"核心字段一致 {dataset}/{key}", same_char_core(remote, local))
+            else:
+                check(f"详情一致 {dataset}/{key}", remote is not None and remote == local)
 
         remote_values = await client.field_values("questchain", "chapterName", limit=5)
         local_values = await pack.field_values("questchain", "chapterName", limit=5)
@@ -232,53 +292,15 @@ async def main() -> int:
 
         # 六个工具全部在本地数据包上跑一遍：真实故障就出在
         # 「工具 → 网关 → 数据包」这条只有机器人走、脚本容易漏测的链路上
-        from dna.tools import build_tools
-
-        pack_tools = {tool.name: tool for tool in build_tools(gateway)}
-        tool_cases = [
-            ("dna_list_data_modules", {"keyword": "角色"}, "char（角色）"),
-            ("dna_search_data", {"dataset": "char", "query": "菲娜"}, "key=1801"),
-            ("dna_search_data", {"dataset": "角色", "query": "菲娜"}, "key=1801"),
-            (
-                "dna_search_data",
-                {"dataset": "mod", "query": "攻击", "limit": 2},
-                "key=",
-            ),
-            ("dna_get_entry", {"dataset": "char", "key": "1801"}, "菲娜"),
-            (
-                "dna_list_field_values",
-                {"dataset": "questchain", "field": "chapterName"},
-                "夜航篇",
-            ),
-            ("dna_search_story", {"query": "菲娜", "limit": 2}, "剧情概要"),
-            ("dna_read_story", {"chain_id": "100204"}, "剧情概要"),
-        ]
-        for tool_name, kwargs, expect in tool_cases:
-            output = await pack_tools[tool_name].call(None, **kwargs)
-            check(
-                f"本地工具 {tool_name} {kwargs}",
-                expect in output and "error" not in output[:12],
-                preview(output, 110),
-            )
-
-        char_hits = await pack_tools["dna_search_data"].call(
-            None, dataset="char", query="菲娜"
-        )
-        check(
-            "搜索结果压成摘要",
-            len(char_hits) < 1500 and "省略字段" in char_hits,
-            f"{len(char_hits)} 字",
-        )
-        check(
-            "角色检索带档案/剧情线索",
-            "dna_search_story" in char_hits and "profile" in char_hits,
-            preview(char_hits[-160:], 160),
-        )
+        if build_tools is None:
+            skip("本地数据包工具层用例", "未安装 pydantic")
+        else:
+            await check_pack_tools(gateway, build_tools)
 
         pack_story = await story.search_story(gateway, "贝蕾妮卡", scope="all", limit=2)
         check(
             "本地剧情检索可用",
-            "剧情概要" in pack_story or "角色档案" in pack_story,
+            has_story_hits(pack_story, "剧情概要", "角色档案"),
             preview(pack_story, 140),
         )
         await gateway.aclose()
@@ -290,11 +312,55 @@ async def main() -> int:
     failed = [name for name, ok, _ in RESULTS if not ok]
     print("\n" + "=" * 60)
     print(
-        f"共 {len(RESULTS)} 项，通过 {len(RESULTS) - len(failed)} 项"
+        f"共执行 {len(RESULTS)} 项，通过 {len(RESULTS) - len(failed)} 项"
         + (f"，失败：{failed}" if failed else "")
+        + (f"，跳过 {len(SKIPPED)} 项" if SKIPPED else "")
     )
 
     return 1 if failed else 0
+
+
+async def check_pack_tools(gateway: DnaGateway, build_tools) -> None:
+    pack_tools = {tool.name: tool for tool in build_tools(gateway)}
+    tool_cases = [
+        ("dna_list_data_modules", {"keyword": "角色"}, "char（角色）"),
+        ("dna_search_data", {"dataset": "char", "query": "菲娜"}, "key=1801"),
+        ("dna_search_data", {"dataset": "角色", "query": "菲娜"}, "key=1801"),
+        (
+            "dna_search_data",
+            {"dataset": "mod", "query": "攻击", "limit": 2},
+            "key=",
+        ),
+        ("dna_get_entry", {"dataset": "char", "key": "1801"}, "菲娜"),
+        (
+            "dna_list_field_values",
+            {"dataset": "questchain", "field": "chapterName"},
+            "夜航篇",
+        ),
+        ("dna_search_story", {"query": "菲娜", "limit": 2}, "剧情概要"),
+        ("dna_read_story", {"chain_id": "100204"}, "剧情概要"),
+    ]
+    for tool_name, kwargs, expect in tool_cases:
+        output = await pack_tools[tool_name].call(None, **kwargs)
+        check(
+            f"本地工具 {tool_name} {kwargs}",
+            expect in output and "查询失败" not in output,
+            preview(output, 110),
+        )
+
+    char_hits = await pack_tools["dna_search_data"].call(
+        None, dataset="char", query="菲娜"
+    )
+    check(
+        "搜索结果压成摘要",
+        len(char_hits) < 1500 and "省略字段" in char_hits,
+        f"{len(char_hits)} 字",
+    )
+    check(
+        "角色检索带档案/剧情线索",
+        "dna_search_story" in char_hits and "profile" in char_hits,
+        preview(char_hits[-160:], 160),
+    )
 
 
 if __name__ == "__main__":

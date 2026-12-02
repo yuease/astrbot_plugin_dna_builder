@@ -16,6 +16,9 @@ AstrBot 插件：DOB 二重螺旋资料库（数据来自 DNA Builder，简称 D
 
 from __future__ import annotations
 
+import os
+import time
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -24,13 +27,23 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 
 from .dna import render, story
-from .dna.client import DEFAULT_ENDPOINT, DnaClient, DnaError, clip
-from .dna.gateway import DnaGateway
+from .dna.client import (
+    DEFAULT_ENDPOINT,
+    DnaClient,
+    DnaError,
+    clip,
+    normalize_max_chars,
+    public_error,
+    public_url,
+)
+from .dna.gateway import VALID_MODES, DnaGateway
 from .dna.pack import DEFAULT_PACK_BASE_URL, DnaPack
 from .dna.tools import build_tools
 
 COMMAND_MAX_CHARS = 1500
 """指令回复的字符上限：QQ 单条消息放不下长结果，这里主动截断。"""
+MANUAL_UPDATE_COOLDOWN = 30
+PLUGIN_NAME = "astrbot_plugin_dna_builder"
 
 HELP_TEXT = (
     "DOB 二重螺旋资料库（数据来自 DNA Builder）：\n"
@@ -45,10 +58,10 @@ HELP_TEXT = (
 
 
 @register(
-    "astrbot_plugin_dna_builder",
+    PLUGIN_NAME,
     "yuease",
     "基于 DOB（DNA Builder）的《二重螺旋》资料库查询：角色/武器/魔之楔等准确数据 + 剧情检索。",
-    "1.2.5",
+    "1.2.6",
     "https://github.com/yuease/astrbot_plugin_dna_builder",
 )
 class DnaBuilderPlugin(Star):
@@ -62,7 +75,11 @@ class DnaBuilderPlugin(Star):
         super().__init__(context)
 
         cfg = config or {}
-        max_chars = int(cfg.get("max_chars") or 2600)
+        configured_mode = cfg.get("data_source")
+        mode = str("" if configured_mode is None else configured_mode).strip().lower() or "auto"
+        if mode not in VALID_MODES:
+            raise ValueError(f"未知 data_source：{mode!r}，可用值为 auto、pack、api")
+        max_chars = normalize_max_chars(cfg.get("max_chars"))
         self.api = DnaClient(
             endpoint=str(cfg.get("api_endpoint") or DEFAULT_ENDPOINT),
             timeout=cfg.get("timeout") or 20,
@@ -70,7 +87,6 @@ class DnaBuilderPlugin(Star):
             proxy=str(cfg.get("proxy") or ""),
         )
 
-        mode = str(cfg.get("data_source") or "auto").strip().lower()
         self.pack: DnaPack | None = None
         if mode != "api":
             self.pack = DnaPack(
@@ -87,6 +103,8 @@ class DnaBuilderPlugin(Star):
             self.api, self.pack, mode=mode, max_chars=max_chars, log=logger
         )
         self.tools = build_tools(self.client)
+        self._fallback_tools: list[Any] = []
+        self._last_manual_update_at: float | None = None
 
         if cfg.get("enable_llm_tools", True):
             self._register_llm_tools()
@@ -97,22 +115,40 @@ class DnaBuilderPlugin(Star):
 
     @staticmethod
     def _pack_cache_dir() -> Path:
-        """
-        数据包缓存目录：优先放 AstrBot 的插件数据目录（升级 / 重装插件不会丢），
-        拿不到时退回插件自身目录下的 cache。
+        """优先使用宿主数据目录，发现旧安装的缓存时继续复用。"""
+        legacy = Path(__file__).resolve().parent / "cache" / "data-pack"
+        official = None
+        for module_name in ("astrbot.api.star", "astrbot.core.star.star_tools"):
+            try:
+                star_tools = import_module(module_name).StarTools
+                official = Path(star_tools.get_data_dir(PLUGIN_NAME)) / "data-pack"
+                break
+            except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                continue
 
-        @return: 缓存目录
-        """
-        try:
-            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+        if official is None:
+            try:
+                paths = import_module("astrbot.core.utils.astrbot_path")
+            except ImportError:
+                paths = None
+            if paths is not None:
+                data_path = getattr(paths, "get_astrbot_data_path", None)
+                plugin_data_path = getattr(paths, "get_astrbot_plugin_data_path", None)
+                if callable(data_path):
+                    official = (
+                        Path(data_path()) / "plugin_data" / PLUGIN_NAME / "data-pack"
+                    )
+                elif callable(plugin_data_path):
+                    official = Path(plugin_data_path()) / PLUGIN_NAME / "data-pack"
 
-            return (
-                Path(get_astrbot_plugin_data_path())
-                / "astrbot_plugin_dna_builder"
-                / "data-pack"
-            )
-        except Exception:  # noqa: BLE001 - 各版本路径 API 有差异，退回插件目录
-            return Path(__file__).resolve().parent / "cache" / "data-pack"
+        if official is None and getattr(import_module("astrbot"), "__file__", None):
+            root = Path(os.environ.get("ASTRBOT_ROOT") or Path.cwd())
+            official = root / "data" / "plugin_data" / PLUGIN_NAME / "data-pack"
+        if official is None or (
+            not (official / "state.json").is_file() and (legacy / "state.json").is_file()
+        ):
+            return legacy
+        return official
 
     async def initialize(self):
         """插件加载后启动数据包预热（auto / pack 模式才会真的下载）。"""
@@ -138,8 +174,15 @@ class DnaBuilderPlugin(Star):
 
         try:
             manager = self.context.provider_manager.llm_tools
-            manager.func_list.extend(self.tools)
-            logger.info("已注册 %d 个 DNA Builder 工具（旧接口）", len(self.tools))
+            names = {tool.name for tool in manager.func_list}
+            added = []
+            for tool in self.tools:
+                if tool.name not in names:
+                    added.append(tool)
+                    names.add(tool.name)
+            manager.func_list.extend(added)
+            self._fallback_tools.extend(added)
+            logger.info("已注册 %d 个 DNA Builder 工具（旧接口）", len(added))
         except Exception:
             logger.exception(
                 "注册函数工具失败；/dna 指令仍可用，请在插件配置里检查 AstrBot 版本。"
@@ -164,12 +207,12 @@ class DnaBuilderPlugin(Star):
         try:
             text = await self._handle(self._extract_argument(event.message_str or ""))
         except DnaError as exc:
-            text = f"查询失败：{exc}"
-        except Exception as exc:  # noqa: BLE001 - 兜底，避免单个异常影响机器人
+            text = f"查询失败：{public_error(str(exc))}"
+        except Exception:
             logger.exception("dna 指令处理失败")
-            text = f"处理出错：{exc}"
+            text = "处理出错，请稍后重试或查看后台日志。"
 
-        yield event.plain_result(clip(text, COMMAND_MAX_CHARS))
+        yield event.plain_result(clip(text, min(COMMAND_MAX_CHARS, self.client.max_chars)))
 
     @staticmethod
     def _extract_argument(message: str) -> str:
@@ -256,12 +299,23 @@ class DnaBuilderPlugin(Star):
 
         @return: 状态文本
         """
-        self.client.start_warmup(force=force)
+        retry_in = 0
+        if force and self.pack is not None:
+            now = time.monotonic()
+            last = self._last_manual_update_at
+            if last is not None and now - last < MANUAL_UPDATE_COOLDOWN:
+                retry_in = MANUAL_UPDATE_COOLDOWN - int(now - last)
+            else:
+                self._last_manual_update_at = now
+        if not retry_in:
+            self.client.start_warmup(force=force)
         status = self.client.status()
         lines = [
             f"数据源模式：{status['mode']}（当前使用：{status['active']}）",
-            f"实时在线查询：{status['endpoint']}",
+            f"实时在线查询：{public_url(status['endpoint'])}",
         ]
+        if retry_in:
+            lines.append(f"刚发起过更新，请 {retry_in} 秒后再试。")
 
         pack = status.get("pack")
         if not pack:
@@ -279,12 +333,10 @@ class DnaBuilderPlugin(Star):
         elif status.get("downloading"):
             lines.append("本地数据包：下载中…（完成后自动切换为本地查询）")
         else:
-            self.client.start_warmup()
-            lines.append("本地数据包：未就绪，已开始后台下载（约 20 MB，来自官方 CDN）")
+            lines.append("本地数据包：未就绪")
 
-        lines.append(f"缓存目录：{pack['cacheDir']}")
         if pack.get("lastError"):
-            lines.append(f"最近错误：{pack['lastError']}")
+            lines.append(f"最近错误：{public_error(pack['lastError'], pack['cacheDir'])}")
 
         return "\n".join(lines)
 
@@ -292,6 +344,14 @@ class DnaBuilderPlugin(Star):
 
     async def terminate(self):
         """插件卸载 / 停用时释放 HTTP 连接。"""
+        if self._fallback_tools:
+            try:
+                tools = self.context.provider_manager.llm_tools.func_list
+                added_ids = {id(tool) for tool in self._fallback_tools}
+                tools[:] = [tool for tool in tools if id(tool) not in added_ids]
+                self._fallback_tools.clear()
+            except Exception:
+                logger.exception("清理旧接口注册的资料库工具失败")
         try:
             await self.client.aclose()
         except Exception:

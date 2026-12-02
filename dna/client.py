@@ -17,10 +17,15 @@ DNA Builder 数据访问层。
 from __future__ import annotations
 
 import json
+import re
 import time
+from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+
+from .store import project
 
 DEFAULT_ENDPOINT = "https://api.dna-builder.cn/graphql"
 """DNA Builder 公开 GraphQL 服务；可在插件配置里用 api_endpoint 覆盖。"""
@@ -69,7 +74,44 @@ query($dataset: String!, $field: String!, $limit: Int) {
 
 
 class DnaError(RuntimeError):
-    """资料库查询失败（网络、协议或参数问题），调用方直接展示给用户即可。"""
+    """资料库查询失败（网络、协议或参数问题）。"""
+
+
+def public_url(url: str) -> str:
+    """生成可在聊天中显示的地址。"""
+    try:
+        parts = urlsplit(url)
+        if len(parts.scheme) < 2 or parts.scheme == "file" or not parts.hostname:
+            return "（地址已隐藏）"
+        return urlunsplit(
+            (parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", "")
+        )
+    except ValueError:
+        return "（地址已隐藏）"
+
+
+def public_error(text: str, *local_paths: str) -> str:
+    """隐藏异常中的 URL 凭据和本机绝对路径。"""
+    parts = re.split(
+        r"""([a-z][a-z0-9+.-]*://[^\s<>"'，。；]+)""", text, flags=re.I
+    )
+    for index, part in enumerate(parts):
+        if index % 2:
+            parts[index] = public_url(part)
+            continue
+        for path in local_paths:
+            if len(path) > 1:
+                for form in {path, path.replace("\\", "/"), path.replace("/", "\\")}:
+                    part = re.sub(re.escape(form), "（本机路径已隐藏）", part, flags=re.I)
+        parts[index] = re.sub(
+            r"""(['"])(?:[a-z]:[\\/]|\\\\|/)[^\r\n]*?\1"""
+            r"""|(?<![\w/])(?:[a-z]:[\\/]|\\\\)[^\s'"<>()\[\]「」（）：:；，。;]+"""
+            r"""|(?<![\w/])/(?:[^/\s'"<>()\[\]「」（）：:；，。;]+/)+[^/\s'"<>()\[\]「」（）：:；，。;]+""",
+            "（本机路径已隐藏）",
+            part,
+            flags=re.I,
+        )
+    return "".join(parts)
 
 
 def dumps(value: Any) -> str:
@@ -82,7 +124,71 @@ def clip(text: str, limit: int) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
 
-    return f"{text[:limit]}…（已截断，原文 {len(text)} 字）"
+    marker = f"…（已截断，原文 {len(text)} 字）"
+    return text[: limit - len(marker)] + marker if limit > len(marker) else text[:limit]
+
+
+def normalize_max_chars(value: Any) -> int:
+    try:
+        return max(500, int(value or 2600))
+    except (TypeError, ValueError, OverflowError):
+        return 2600
+
+
+async def bounded_chunks(
+    response: httpx.Response, limit: int, label: str
+) -> AsyncIterator[bytes]:
+    """读取未压缩 HTTP 响应，在交付每块前检查体积。"""
+    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+        raise DnaError(f"{label}返回了不支持的 Content-Encoding")
+    try:
+        length = int(response.headers.get("content-length", ""))
+    except ValueError:
+        length = 0
+    if length > limit:
+        raise DnaError(f"{label}超过上限（{limit} 字节）")
+    if response.is_stream_consumed:
+        # 某些 transport 会直接返回已缓冲的响应。
+        body = response.content
+        if len(body) > limit:
+            raise DnaError(f"{label}超过上限（{limit} 字节）")
+        if body:
+            yield body
+        return
+    size = 0
+    async for chunk in response.aiter_raw():
+        size += len(chunk)
+        if size > limit:
+            raise DnaError(f"{label}超过上限（{limit} 字节）")
+        if chunk:
+            yield chunk
+
+
+async def read_bounded(response: httpx.Response, limit: int, label: str) -> bytearray:
+    body = bytearray()
+    async for chunk in bounded_chunks(response, limit, label):
+        body.extend(chunk)
+    return body
+
+
+def _response_list(data: dict, key: str, item_type: type) -> list:
+    value = data.get(key)
+    if not isinstance(value, list) or any(
+        not isinstance(item, item_type) for item in value
+    ):
+        raise DnaError(f"资料库响应字段 {key} 结构异常")
+    return value
+
+
+def _metadata_rows(data: dict, key: str) -> list[dict]:
+    rows = _response_list(data, key, dict)
+    for row in rows:
+        if not isinstance(row.get("id"), str) or not row["id"] or any(
+            row.get(field) is not None and not isinstance(row[field], str)
+            for field in ("label", "module", "baseId", "locale")
+        ):
+            raise DnaError(f"资料库响应字段 {key} 包含非法元数据")
+    return rows
 
 
 class DnaClient:
@@ -103,7 +209,7 @@ class DnaClient:
         """
         self.endpoint = (endpoint or DEFAULT_ENDPOINT).strip()
         self.timeout = max(3.0, float(timeout or 20.0))
-        self.max_chars = max(500, int(max_chars or 2600))
+        self.max_chars = normalize_max_chars(max_chars)
         self.proxy = (proxy or "").strip()
 
         self._http: httpx.AsyncClient | None = None
@@ -121,7 +227,7 @@ class DnaClient:
                 "timeout": httpx.Timeout(self.timeout),
                 "headers": {
                     "Content-Type": "application/json",
-                    "User-Agent": "astrbot-plugin-dna-builder/1.0",
+                    "User-Agent": "astrbot-plugin-dna-builder/1.2.6",
                 },
             }
             if self.proxy:
@@ -148,30 +254,38 @@ class DnaClient:
         client = await self._client()
 
         try:
-            resp = await client.post(
-                self.endpoint, json={"query": query, "variables": variables or {}}
-            )
+            async with client.stream(
+                "POST",
+                self.endpoint,
+                json={"query": query, "variables": variables or {}},
+                headers={"Accept-Encoding": "identity"},
+            ) as response:
+                if response.status_code != 200:
+                    raise DnaError(f"资料库返回 HTTP {response.status_code}")
+                body = await read_bounded(response, 16 << 20, "资料库响应")
         except httpx.HTTPError as exc:
             raise DnaError(f"连接资料库失败：{exc}") from exc
 
-        if resp.status_code != 200:
-            raise DnaError(f"资料库返回 HTTP {resp.status_code}")
-
         try:
-            payload = resp.json()
-        except ValueError as exc:
+            payload = json.loads(body)
+        except (ValueError, RecursionError) as exc:
             raise DnaError("资料库返回了非 JSON 响应") from exc
 
+        if not isinstance(payload, dict):
+            raise DnaError("资料库响应必须是对象")
         errors = payload.get("errors")
+        if errors is not None and not isinstance(errors, list):
+            raise DnaError("资料库响应的 errors 字段结构异常")
         if errors:
-            message = (
-                errors[0].get("message")
-                if isinstance(errors[0], dict)
-                else str(errors[0])
-            )
+            first = errors[0]
+            message = first.get("message") if isinstance(first, dict) else first
+            if not isinstance(message, str) or not message:
+                message = "未知错误"
             raise DnaError(f"资料库查询出错：{message}")
-
-        return payload.get("data") or {}
+        data = payload.get("data")
+        if data is not None and not isinstance(data, dict):
+            raise DnaError("资料库响应的 data 字段结构异常")
+        return data if data is not None else {}
 
     # ------------------------------------------------------------ 元信息与解析
 
@@ -187,7 +301,7 @@ class DnaClient:
             return self._modules
 
         data = await self.gql(Q_MODULES)
-        modules = data.get("gameDataModules") or []
+        modules = _metadata_rows(data, "gameDataModules")
         self._modules = modules
         self._modules_at = now
         self._all_sets = None
@@ -202,17 +316,17 @@ class DnaClient:
             if cached is not None:
                 return cached
 
-            sets = (await self.gql(Q_SETS, {"module": module})).get(
-                "gameDataSets"
-            ) or []
+            sets = _metadata_rows(
+                await self.gql(Q_SETS, {"module": module}), "gameDataSets"
+            )
             self._sets[module] = sets
 
             return sets
 
         if self._all_sets is None:
-            self._all_sets = (await self.gql(Q_SETS, {"module": None})).get(
-                "gameDataSets"
-            ) or []
+            self._all_sets = _metadata_rows(
+                await self.gql(Q_SETS, {"module": None}), "gameDataSets"
+            )
 
         return self._all_sets
 
@@ -326,39 +440,44 @@ class DnaClient:
 
         data = await self.gql(Q_SEARCH, {"input": payload})
 
-        return data.get("gameData") or {}
+        page = data.get("gameData")
+        if not isinstance(page, dict):
+            raise DnaError("资料库响应字段 gameData 结构异常")
+        items = _response_list(page, "items", dict)
+        if any(
+            not isinstance(item.get("key"), str) or "data" not in item for item in items
+        ):
+            raise DnaError("资料库响应字段 gameData 包含非法记录")
+        return page
 
     async def record(
         self, dataset: str, key: str, fields: list[str] | None = None
     ) -> dict | None:
         """
-        按 key 取单条记录；不存在时返回 None。传 fields 时改用 gameData 做字段投影。
+        按 key 取单条记录；不存在时返回 None。命中后可做字段投影。
 
         @param dataset: 数据集 id
         @param key: 记录键（id / 名称 / name / Map 键）
         @param fields: 可选的字段投影
         @return: {"key": ..., "data": ...} 或 None
         """
-        if fields:
-            page = await self.search(
-                dataset,
-                filters=[{"field": "id", "op": "EQ", "value": key}],
-                fields=fields,
-                limit=1,
-            )
-            items = page.get("items") or []
-
-            return items[0] if items else None
-
         data = await self.gql(Q_RECORD, {"dataset": dataset, "key": str(key)})
-
-        return data.get("gameDataRecord")
+        record = data.get("gameDataRecord")
+        if record is None and "gameDataRecord" in data:
+            return None
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get("key"), str)
+            or "data" not in record
+        ):
+            raise DnaError("资料库响应字段 gameDataRecord 结构异常")
+        return {**record, "data": project(record["data"], fields)} if fields else record
 
     async def field_names(self, dataset: str, limit: int = 60) -> list[str]:
         """取数据集的顶层字段名。"""
         data = await self.gql(Q_FIELDS, {"dataset": dataset, "limit": limit})
 
-        return data.get("gameDataFields") or []
+        return _response_list(data, "gameDataFields", str)
 
     async def field_values(
         self, dataset: str, field: str, limit: int = 50
@@ -368,7 +487,7 @@ class DnaClient:
             Q_FIELD_VALUES, {"dataset": dataset, "field": field, "limit": limit}
         )
 
-        return data.get("gameDataFieldValues") or []
+        return _response_list(data, "gameDataFieldValues", dict)
 
     async def npc_names(self, ids: list[int]) -> dict[int, str]:
         """
@@ -393,8 +512,12 @@ class DnaClient:
 
         names: dict[int, str] = {}
         for item in page.get("items") or []:
-            data = item.get("data") or {}
-            if isinstance(data.get("id"), int) and data.get("name"):
+            data = item.get("data")
+            if (
+                isinstance(data, dict)
+                and isinstance(data.get("id"), int)
+                and data.get("name")
+            ):
                 names[data["id"]] = str(data["name"])
 
         return names

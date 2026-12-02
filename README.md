@@ -51,15 +51,18 @@
 - **内容**：zip 里是 msgpack 编好的各模块数据（角色 / 武器 / 魔之楔 / 怪物 / 成就 / 任务链 /
   剧情 / 语音 / 档案 …，共 79 个模块、165 个数据集），当前版本约 **22 MB**；
 - **缓存**：下载一次存在 AstrBot 的插件数据目录
-  （`data/plugin_data/astrbot_plugin_dna_builder/data-pack/`），重装 / 升级插件都不会丢；
+  （通常为 `data/plugin_data/astrbot_plugin_dna_builder/data-pack/`）。新目录还没有状态文件时，
+  插件会继续复用已有的 `cache/data-pack/`；
 - **更新**：启动时检查是否到期，运行期间默认每 12 小时请求一次几 KB 的 `versions.json`，
-  只有出现新版本才会重新下载。检查和下载在后台进行，失败时保留旧包并在状态中显示错误；
+  只有出现新版本才会重新下载。新包通过 ZIP、版本和记录校验后才切换，保留上一版用于恢复；
 - **查询**：全部在本地解码检索，实测单次几毫秒到几十毫秒，剧情跨表检索也不用等网络。
 
-用 `/dna 数据包` 可以随时看当前版本、构建时间与缓存位置。
-用 `/dna 数据包 更新` 可忽略检查间隔，立即在后台检查并下载新版本，完成后再次查看状态即可。
+用 `/dna 数据包` 可以看当前版本、构建时间、更新进度及脱敏后的错误信息。聊天中隐藏本机缓存绝对路径。
+用 `/dna 数据包 更新` 可忽略定时检查间隔，立即在后台检查新版本。聊天指令的手动更新间隔为 30 秒。
 `pack_refresh_hours=0` 会关闭自动检查，但仍允许首次下载和手动更新。
-更新失败后默认五分钟重试；状态会显示失败阶段与异常类型。在线查询和数据包下载共用 `proxy` 配置。
+更新失败后默认退避五分钟，首次下载失败同样适用。配置的自动检查间隔少于五分钟时，使用较短的间隔。
+在线查询和数据包下载共用 `proxy` 配置。
+自建镜像需在配置的基址直接提供版本清单与包文件。HTTP 响应使用 identity 编码，ZIP 成员使用 Stored 或 Deflate。
 
 插件也保留了**实时在线**模式作为可选项（走 `api.dna-builder.cn` 的公开 GraphQL 服务，
 每次查询联网、数据永远最新），用配置项 `data_source` 切换：
@@ -106,9 +109,9 @@ WebUI 插件配置页（`_conf_schema.json`）：
 | `pack_base_url` | `https://cdn.dobapp.cc/data-pack/` | 官方数据包 CDN，可换成自建镜像 |
 | `pack_refresh_hours` | `12` | 数据包更新检查间隔（小时），`0` 表示不主动检查 |
 | `pack_timeout` | `60` | 数据包下载超时（秒） |
-| `pack_max_mb` | `128` | 数据包体积上限，超限放弃下载并回落到在线查询 |
+| `pack_max_mb` | `128` | 数据包体积上限。超限保留可用旧包。没有可用包时，`auto` 回退到在线查询，`pack` 报错且只使用本地数据包 |
 | `timeout` | `20` | 单次查询超时（秒） |
-| `max_chars` | `2600` | 单次工具返回字符上限 |
+| `max_chars` | `2600` | 工具与指令的返回字符上限，最小 500 |
 | `proxy` | 空 | 可选 HTTP 代理 |
 | `enable_llm_tools` | `true` | 关闭后模型不自动查，但 `/dna` 指令仍可用 |
 | `api_endpoint` | `https://api.dna-builder.cn/graphql` | 仅在 `api` / `auto` 兜底时用到的实时在线查询地址 |
@@ -125,10 +128,14 @@ python tests/selftest.py
 以及六个工具的调用与 JSON Schema 合法性；末尾还会下载官方数据包，把同一批查询在
 「在线查询」与「本地数据包」两条路上跑一遍并逐项比对（首次运行需要约 22 MB 下载）。
 
-数据包自动更新的离线回归测试（不请求上游）：
+运行时依赖为 `httpx` 和 `msgpack`。工具层的 `pydantic` 由 AstrBot 宿主提供，脱离宿主做测试时可自行安装。
+`jsonschema` 用于开发时校验工具 Schema。测试环境缺少这些可选依赖时，相关用例会明确显示为跳过。
+
+运行离线回归与插件装配测试：
 
 ```bash
-python -m unittest discover -s tests -p 'test_pack_updates.py' -v
+python -m unittest discover -s tests -v
+python tests/import_check.py
 ```
 
 ## 已知限制
@@ -139,7 +146,8 @@ python -m unittest discover -s tests -p 'test_pack_updates.py' -v
   最新的内容，把 `data_source` 设成 `api` 走实时在线查询；
 - 一次查询只针对一个数据集，没有跨数据集全文搜索；跨模块找线索请用 `dna_search_story`，
   或先用 `dna_list_data_modules` 定位模块；
-- 多语言翻译表（`translations`，17 MB）不进内存缓存，只有显式查它才解码；
+- 多语言翻译表（`translations`，17 MB）的数据集清单只读取导出声明，条数显示为未知。
+  显式查询才会解码，模块值和归一化后的数据集都不进入缓存；
 - QQ 单条消息长度有限，指令回复截断到 1500 字（可改 `main.py` 里的 `COMMAND_MAX_CHARS`）；
 - 数据包模式联网极少（只有版本检查与下载）；如果切到 `api` 模式，也请别高频轮询，
   插件对元信息做了 30 分钟缓存。

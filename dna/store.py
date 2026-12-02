@@ -205,10 +205,10 @@ def text_contains(node: Any, needle: str) -> bool:
 def _sort_key(item: dict, field: str) -> tuple:
     """排序键：数值优先，缺失值恒排最后。"""
     scalars = flatten_scalars(values_at(item.get("data"), field))
-    if not scalars:
+    value = next((value for value in scalars if value is not None), None)
+    if value is None:
         return (2, 0.0, "")
 
-    value = scalars[0]
     if isinstance(value, bool):
         return (0, float(value), "")
 
@@ -294,11 +294,18 @@ class LocalDataset:
         for rule in reversed(sort or []):
             field = str(rule.get("field") or "")
             if field:
-                matched = sorted(
-                    matched,
-                    key=lambda record: _sort_key(record, field),
+                present, missing = [], []
+                for record in matched:
+                    key = _sort_key(record, field)
+                    if key[0] == 2:
+                        missing.append(record)
+                    else:
+                        present.append((key, record))
+                present.sort(
+                    key=lambda pair: pair[0],
                     reverse=str(rule.get("order", "ASC")).upper() == "DESC",
                 )
+                matched = [record for _, record in present] + missing
 
         total = len(matched)
         page = matched[offset : offset + limit]

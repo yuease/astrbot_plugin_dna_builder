@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+import msgpack
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -27,14 +28,26 @@ from dna.gateway import DnaGateway
 from dna.pack import DnaPack
 
 
-def package(version: str) -> bytes:
+def package(
+    version: str, *, module_payloads: dict[str, dict | bytes] | None = None, **manifest_fields
+) -> bytes:
+    if module_payloads is None:
+        module_payloads = {"char.data": {"default": [{"id": 1, "name": version}]}}
+    declarations = {
+        key: {"exports": list(value) if isinstance(value, dict) else ["default"]}
+        for key, value in module_payloads.items()
+    }
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("manifest.json", json.dumps({
             "version": version,
             "builtAt": "2026-10-22T00:00:00Z",
-            "modules": {"char.data": {}},
+            "modules": declarations,
+            **manifest_fields,
         }))
+        for key, value in module_payloads.items():
+            raw = value if isinstance(value, bytes) else msgpack.packb(value, use_bin_type=True)
+            archive.writestr(f"modules/{key}.msgpack", raw)
     return buffer.getvalue()
 
 
@@ -46,6 +59,7 @@ class PackUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.response_status = 200
         self.block = None
+        self.download_started = None
         self.pack._http = httpx.AsyncClient(transport=httpx.MockTransport(self.respond))
         self.gateway = DnaGateway(DnaClient(), self.pack)
         self.addAsyncCleanup(self.gateway.aclose)
@@ -55,16 +69,24 @@ class PackUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.pack.version = "old"
         self.pack.zip_path.write_bytes(package("old"))
         self.pack.checked_at = time.time() - 13 * 3600
-        self.pack._save_state()
+        (Path(self.temp.name) / "state.json").write_text(json.dumps({
+            "version": "old", "checkedAt": self.pack.checked_at,
+        }), encoding="utf-8")
+
+    def clear_old_pack(self):
+        self.pack.zip_path.unlink()
+        (Path(self.temp.name) / "state.json").unlink()
+        self.pack._load_state()
 
     async def respond(self, request):
         self.requests.append(request.url.path)
-        if self.block is not None:
-            await self.block.wait()
         if request.url.path.endswith("versions.json"):
             return httpx.Response(self.response_status, json=[{
                 "version": "new", "packageFile": "new.zip",
             }])
+        if self.block is not None:
+            self.download_started.set()
+            await self.block.wait()
         return httpx.Response(200, content=package("new"))
 
     async def finish_update(self):
@@ -84,15 +106,25 @@ class PackUpdateTests(unittest.IsolatedAsyncioTestCase):
     async def test_queries_keep_working_while_update_downloads(self):
         for mode in ("auto", "pack"):
             with self.subTest(mode=mode):
+                (Path(self.temp.name) / "new.zip").unlink(missing_ok=True)
+                self.seed_old_pack()
+                self.pack._load_state()
                 self.gateway.mode = mode
-                self.pack.checked_at = 0
                 self.block = asyncio.Event()
-                rows = await self.gateway.modules()
-                self.assertEqual(rows[0]["id"], "char")
-                self.assertEqual(self.pack.version, "old" if mode == "auto" else "new")
-                self.block.set()
+                self.download_started = asyncio.Event()
+                self.gateway.start_warmup()
+                try:
+                    await asyncio.wait_for(self.download_started.wait(), timeout=2)
+                    row = await asyncio.wait_for(self.gateway.record("char", "1"), timeout=2)
+                    self.assertEqual(row["data"]["name"], "old")
+                    self.assertEqual(self.pack.version, "old")
+                    self.assertFalse(self.gateway._warm_task.done())
+                finally:
+                    self.block.set()
                 await self.finish_update()
-        self.assertEqual(self.pack.version, "new")
+                self.assertEqual(self.pack.version, "new")
+                row = await self.gateway.record("char", "1")
+                self.assertEqual(row["data"]["name"], "new")
 
     async def test_fresh_pack_does_not_request_network(self):
         self.pack.checked_at = time.time()
@@ -111,7 +143,7 @@ class PackUpdateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_checks_still_allow_first_download(self):
         await self.pack.aclose()
-        self.pack.version = ""
+        self.clear_old_pack()
         self.pack.refresh_hours = 0
         self.pack._http = httpx.AsyncClient(transport=httpx.MockTransport(self.respond))
         self.gateway.start_warmup()
@@ -141,6 +173,29 @@ class PackUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.pack.is_ready())
         self.assertIn("下载数据包 vnew", self.pack.last_error)
         self.assertIn("DnaError: download failed", self.pack.last_error)
+
+    async def test_invalid_candidate_keeps_old_records_through_restart(self):
+        malformed = io.BytesIO()
+        with zipfile.ZipFile(malformed, "w") as archive:
+            archive.writestr("manifest.json", "[]")
+        for body, error in (
+            (malformed.getvalue(), "manifest 必须是对象"),
+            (package("new", module_payloads={}, modules={"char.data": {"exports": ["default"]}}),
+             "缺少声明的模块"),
+            (package("different"), "版本与版本清单不一致"),
+            (package("new", module_payloads={"char.data": {"default": []}}), "没有可实际查询的记录"),
+        ):
+            with self.subTest(error=error):
+                current = await self.pack.record("char", "1")
+                self.assertEqual(current["data"]["name"], "old")
+                self.pack._download = AsyncMock(side_effect=lambda _url, path: path.write_bytes(body))
+                self.assertTrue(await self.pack.ensure(force=True))
+                self.assertIn(error, self.pack.last_error)
+                self.assertEqual(await self.pack.record("char", "1"), current)
+                reloaded = DnaPack(self.temp.name)
+                self.assertEqual(await reloaded.record("char", "1"), current)
+                self.assertFalse((Path(self.temp.name) / "new.zip").exists())
+                self.assertEqual(list(Path(self.temp.name).glob("*.part")), [])
 
     async def test_empty_unexpected_error_is_logged_and_persisted(self):
         self.pack._fetch_versions = AsyncMock(side_effect=AssertionError())
@@ -302,11 +357,37 @@ class PackUpdateTests(unittest.IsolatedAsyncioTestCase):
         await future
 
     async def test_shutdown_awaits_timer_and_download_cancellation(self):
-        self.block = asyncio.Event()
+        entered = asyncio.Event()
+        block = asyncio.Event()
+        root = Path(self.temp.name)
+        original_state = (root / "state.json").read_bytes()
+        checked_at = self.pack.checked_at
+
+        class DownloadStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"\x00" * (1 << 20)
+                entered.set()
+                await block.wait()
+
+        async def respond(request):
+            if request.url.path.endswith("versions.json"):
+                return await self.respond(request)
+            return httpx.Response(200, stream=DownloadStream())
+
+        await self.pack._http.aclose()
+        self.pack._http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
         self.gateway.start_warmup()
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        parts = list(root.glob("*.part"))
+        self.assertEqual(len(parts), 1)
+        self.assertGreater(parts[0].stat().st_size, 0)
         tasks = (self.gateway._refresh_task, self.gateway._warm_task)
         await self.gateway.aclose()
         self.assertTrue(all(task.done() for task in tasks))
+        self.assertEqual(self.pack.checked_at, checked_at)
+        self.assertEqual((root / "state.json").read_bytes(), original_state)
+        self.assertEqual(self.pack.update_stage, "")
+        self.assertEqual(list(root.glob("*.part")), [])
 
     async def test_api_mode_never_starts_pack_tasks(self):
         self.gateway.mode = "api"
@@ -316,7 +397,7 @@ class PackUpdateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_pack_download_failure_is_reported(self):
         await self.pack.aclose()
-        self.pack.version = ""
+        self.clear_old_pack()
         self.pack._http = httpx.AsyncClient(transport=httpx.MockTransport(self.respond))
         self.response_status = 503
         with self.assertRaises(DnaError):
@@ -328,7 +409,10 @@ class PluginUpdateTests(unittest.IsolatedAsyncioTestCase):
     async def test_zero_config_and_manual_command(self):
         import import_check
 
-        import_check.install_astrbot_stubs()
+        try:
+            import_check.install_astrbot_stubs()
+        except ImportError as exc:
+            self.skipTest(f"工具层依赖未安装：{exc}")
         package_name = import_check.PACKAGE_NAME
         plugin_package = types.ModuleType(package_name)
         plugin_package.__path__ = [str(import_check.PLUGIN_DIR)]

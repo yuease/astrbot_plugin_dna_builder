@@ -16,10 +16,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from . import render
-from .client import DnaClient, DnaError
+from .client import DnaClient, DnaError, public_error
 
 STORY_SCOPES: dict[str, dict[str, Any]] = {
     "summary": {
@@ -123,8 +124,8 @@ async def _chain_meta(client: DnaClient, keys: list[str]) -> dict[str, dict]:
         except DnaError:
             continue
 
-        if record:
-            result[str(key)] = record.get("data") or record
+        if record and isinstance(record.get("data"), dict):
+            result[str(key)] = record["data"]
 
     return result
 
@@ -147,8 +148,8 @@ async def _role_names(client: DnaClient, ids: list[int]) -> dict[int, str]:
 
     names: dict[int, str] = {}
     for item in page.get("items") or []:
-        data = item.get("data") or {}
-        if isinstance(data.get("id"), int) and data.get("名称"):
+        data = item.get("data")
+        if isinstance(data, dict) and isinstance(data.get("id"), int) and data.get("名称"):
             names[data["id"]] = str(data["名称"])
 
     return names
@@ -166,7 +167,7 @@ def _describe(
     @param role_names: 角色名表
     @return: 一行出处文本
     """
-    data = item.get("data") or {}
+    data = item["data"] if isinstance(item.get("data"), dict) else {}
     key = str(item.get("key"))
 
     if scope_key == "summary":
@@ -189,7 +190,8 @@ def _describe(
         return f"{key} {where}".strip()
 
     if scope_key in ("voice", "profile", "topic"):
-        role = role_names.get(data.get("charId"))
+        char_id = data.get("charId")
+        role = role_names.get(char_id) if isinstance(char_id, int) else None
         role_text = (
             f"{role}"
             if role
@@ -237,7 +239,7 @@ async def search_story(
                 config["dataset"], query=text, fields=config["fields"], limit=per_scope
             )
         except DnaError as exc:
-            blocks.append(f"【{config['title']}】查询失败：{exc}")
+            blocks.append(f"【{config['title']}】查询失败：{public_error(str(exc))}")
             continue
 
         items = page.get("items") or []
@@ -260,9 +262,7 @@ async def search_story(
         ]
         for item in items:
             where = _describe(key, item, chain_meta, role_names)
-            piece = render.snippet(
-                render.flatten_text(item.get("data") or {}), text, width
-            )
+            piece = render.extract_snippet(item.get("data"), text, width)
             lines.append(f"- {where}")
             if piece:
                 lines.append(f"  {piece}")
@@ -302,10 +302,10 @@ async def read_story(
     try:
         chain = await client.record("questchain", chain_key)
     except DnaError as exc:
-        return f"查询任务链失败：{exc}"
+        return f"查询任务链失败：{public_error(str(exc))}"
 
     if chain:
-        data = chain.get("data") or {}
+        data = chain["data"] if isinstance(chain.get("data"), dict) else {}
         title = " · ".join(
             str(data.get(f) or "")
             for f in ("name", "chapterName", "chapterNumber", "episode")
@@ -318,11 +318,12 @@ async def read_story(
 
     try:
         summary = await client.record("storysummary", chain_key)
-    except DnaError:
+    except DnaError as exc:
         summary = None
+        lines.append(f"\n【剧情概要】查询失败：{public_error(str(exc))}")
 
-    if summary:
-        value = (summary.get("data") or {}).get("value")
+    if summary and isinstance(summary.get("data"), dict):
+        value = summary["data"].get("value")
         if value:
             lines.append(f"\n【剧情概要】\n{value}")
 
@@ -331,7 +332,7 @@ async def read_story(
             quest = await client.record("quest", chain_key)
         except DnaError as exc:
             quest = None
-            lines.append(f"\n【对话节选】查询失败：{exc}")
+            lines.append(f"\n【对话节选】查询失败：{public_error(str(exc))}")
 
         if quest:
             dialogues = _collect_dialogues(
@@ -373,7 +374,12 @@ def _speaker(npc: Any, names: dict[int, str]) -> str:
     return render.clean_game_text(name) if name else f"NPC{npc}"
 
 
-def _collect_dialogues(quest_data: dict, max_dialogues: int) -> list[dict]:
+def _dict_items(record: Any, field: str) -> Iterable[dict]:
+    values = record.get(field) if isinstance(record, dict) else None
+    return (value for value in values if isinstance(value, dict)) if isinstance(values, list) else ()
+
+
+def _collect_dialogues(quest_data: Any, max_dialogues: int) -> list[dict]:
     """
     展平 quest 记录里的对话节点。
 
@@ -382,12 +388,12 @@ def _collect_dialogues(quest_data: dict, max_dialogues: int) -> list[dict]:
     @return: [{"npc": npc_id, "text": 台词, "quest": 任务名}, ...]
     """
     collected: list[dict] = []
-    for quest in quest_data.get("quests") or []:
+    for quest in _dict_items(quest_data, "quests"):
         quest_name = quest.get("name")
-        for node in quest.get("nodes") or []:
-            for dialogue in node.get("dialogues") or []:
+        for node in _dict_items(quest, "nodes"):
+            for dialogue in _dict_items(node, "dialogues"):
                 content = dialogue.get("content")
-                if not content:
+                if not isinstance(content, str) or not content:
                     continue
 
                 collected.append(

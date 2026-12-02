@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -326,26 +328,45 @@ def flatten_text(value: Any, limit: int = 8000) -> str:
     @return: 拼接文本
     """
     parts: list[str] = []
-    total = 0
+    remaining = limit
+    for text in _text_nodes(value):
+        if remaining <= 0:
+            break
+        parts.append(text[:remaining])
+        remaining -= len(parts[-1]) + 1
+    return " ".join(parts)
 
-    def walk(node: Any) -> None:
-        nonlocal total
-        if total >= limit:
-            return
 
+def _text_nodes(value: Any) -> Iterator[str]:
+    stack = [iter((value,))]
+    while stack:
+        try:
+            node = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
         if isinstance(node, str):
-            parts.append(node)
-            total += len(node)
+            yield node
         elif isinstance(node, dict):
-            for child in node.values():
-                walk(child)
+            stack.append(iter(node.values()))
         elif isinstance(node, list):
-            for child in node:
-                walk(child)
+            stack.append(iter(node))
 
-    walk(value)
 
-    return " ".join(parts)[:limit]
+def extract_snippet(data: Any, needle: str, width: int = 70) -> str:
+    """在完整字符串节点中定位命中，按原文位置截取上下文。"""
+    pattern = re.compile(re.escape(needle), re.IGNORECASE)
+    for text in _text_nodes(data):
+        match = pattern.search(text)
+        if match is None:
+            continue
+        start = max(0, match.start() - width)
+        stop = min(len(text), match.end() + width)
+        context = " ".join(text[start:stop].split())
+        return ("…" if start else "") + context + ("…" if stop < len(text) else "")
+
+    context = " ".join(flatten_text(data, width * 2).split())
+    return f"（文本未直接命中，记录开头）{context}" if context else ""
 
 
 PLACEHOLDERS = (
