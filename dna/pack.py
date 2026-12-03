@@ -34,7 +34,7 @@ from .labels import HEAVY_MODULES, module_label
 from .store import LocalDataset, normalize
 
 DEFAULT_PACK_BASE_URL = "https://cdn.dobapp.cc/data-pack/"
-USER_AGENT = "astrbot-plugin-dna-builder/1.2.6 (+https://github.com/yuease/astrbot_plugin_dna_builder)"
+USER_AGENT = "astrbot-plugin-dna-builder/1.2.7 (+https://github.com/yuease/astrbot_plugin_dna_builder)"
 
 MANIFEST_FILE = "manifest.json"
 VERSIONS_FILE = "versions.json"

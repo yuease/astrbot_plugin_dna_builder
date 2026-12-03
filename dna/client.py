@@ -227,7 +227,7 @@ class DnaClient:
                 "timeout": httpx.Timeout(self.timeout),
                 "headers": {
                     "Content-Type": "application/json",
-                    "User-Agent": "astrbot-plugin-dna-builder/1.2.6",
+                    "User-Agent": "astrbot-plugin-dna-builder/1.2.7",
                 },
             }
             if self.proxy:
